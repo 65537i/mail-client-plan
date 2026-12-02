@@ -10,6 +10,7 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+.tools/
 *.local
 .env
 .env.*
@@ -22,6 +23,8 @@ dist-ssr
 /src-tauri/fuzz/artifacts
 /src-tauri/fuzz/corpus/mime_bounded/*
 !/src-tauri/fuzz/corpus/mime_bounded/valid_multipart.eml
+!/src-tauri/fuzz/corpus/mime_bounded/encoded_message.eml
+!/src-tauri/fuzz/corpus/mime_bounded/encoded_message_long.eml
 /src-tauri/gen
 
 # Editor directories and files

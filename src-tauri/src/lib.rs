@@ -82,6 +82,74 @@ enum SecretStoreProbeResult {
     Success(String),
     Error(String),
 }
+
+#[cfg(all(test, feature = "security-test", target_os = "linux"))]
+mod secret_store_unavailable_tests {
+    use std::{fs, process::Command};
+
+    use super::{SecretStoreProbeResult, secret_store_probe};
+
+    const CHILD_MARKER: &str = "MAIL_CLIENT_SECRET_STORE_UNAVAILABLE_CHILD";
+
+    #[test]
+    fn unavailable_secret_service_fails_closed_without_home_writes() {
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let result = secret_store_probe(
+                "store".to_string(),
+                "isolated-test-run".to_string(),
+                Some("SYNTHETIC-SECRET-STORE-FAILURE".to_string()),
+            );
+            match result {
+                SecretStoreProbeResult::Error(message) => assert!(
+                    message.starts_with("secure store unavailable:")
+                        || message.starts_with("secure store write failed:"),
+                    "unavailable Secret Service must report an explicit store error"
+                ),
+                SecretStoreProbeResult::Success(_) => {
+                    panic!("store must not succeed without a Secret Service")
+                }
+            }
+            return;
+        }
+
+        let home = std::env::temp_dir().join(format!(
+            "mail-client-secret-store-unavailable-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&home).expect("create isolated test home");
+        let bus_address = format!("unix:path={}", home.join("missing-session-bus").display());
+
+        let child = Command::new(std::env::current_exe().expect("resolve test executable"))
+            .args([
+                "--exact",
+                "secret_store_unavailable_tests::unavailable_secret_service_fails_closed_without_home_writes",
+            ])
+            .env(CHILD_MARKER, "1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+            .env_remove("DBUS_STARTER_ADDRESS")
+            .env_remove("DBUS_STARTER_BUS_TYPE")
+            .output();
+
+        let home_is_empty = fs::read_dir(&home).map(|mut entries| entries.next().is_none());
+        let cleanup = fs::remove_dir_all(&home);
+        cleanup.expect("remove isolated test home");
+
+        let child = child.expect("run isolated Secret Service test process");
+        assert!(
+            child.status.success(),
+            "isolated Secret Service test failed with status {:?}",
+            child.status.code()
+        );
+        assert!(
+            home_is_empty.expect("inspect isolated test home"),
+            "failed Secret Service access must not create files in the home directory"
+        );
+    }
+}
 #[cfg(feature = "mime-poc")]
 pub mod mime_poc;
 

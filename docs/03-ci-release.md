@@ -29,6 +29,10 @@ ARM64でwarnings-as-errors compileとnative fixtures、Node source contractsを�
 
 これでローカル合成native操作に対するGUI不要の収集・TDH decode・相関・停止/drainを実測できたが、hosted/x64、別process/Node control、failed-open/mapped access、全操作/全process coverage、実WebView監査は未実証。ProcmonやAC-05の置換は行わない。次の候補は独立PoCのhosted ARM64検証またはcross-process controlsの縦切りであり、既存必須監査の成功扱いへの切替とは分けて承認・検証する。
 
+別process control候補: `-NodeReadControl` は専用の合成control fileだけを読むsuspended Node childを準備し、ETW開始後にresumeする。read判定はprovider eventのPIDがそのchildと一致し、correlation済みFileObject/FileKeyが合成control pathを指し、operationがReadである場合だけ成立する。ローカルARM64でchildの実read/contentsとmodelの正負fixtureは検証済みだがcaptureは未開始。manual hosted workflowへNode capture stepを追加した。workflow_dispatchがdefault branchで登録されるまでhosted実行はできないため、merge・実captureは行っていない。hosted captureの成功もWebView coverageやAC-05合格を意味しない。
+
+2026-11-27 follow-up: hosted Run 1は`explicit-mode-required`で失敗した。正確なsource revision `e9efd3fb9fccd38498d3720a5a6ac27ce5acaf32`にはwrapper側の`--capture-node-read <node>`とnative CLIの対応分岐が両方存在する。job logではnative compileと`--self-test`の後にmode実行が失敗しているが、実argvは出力されていないため原因未確定。現在のworktreeではmode受け渡し契約をsource-contract regressionへ固定し、引数不足・不正値・未知modeを引数本文なしで区別する固定診断を追加した。native self-testではcapture mode引数の受理・不正形を確認する。Windows ARM64で`/W4 /WX` compile、captureなしの`-NodeReadControl`実行、およびchild Nodeの合成control readも確認した。実captureは管理者権限がないため開始しておらず、capture mode自体のruntime検証は未実施。原因究明とhosted captureは未完了であり、既存監査gateを維持する。
+
 ### Windows hosted investigation history
 
 2026-11-11 PR #3 [Run 632](https://github.com/65537i/mail-client-plan/actions/runs/42886634675)（source `96cadef`）はplan、Ubuntu x64、macOS Intel成功、macOS ARM64は旧runner設定でcancelled、Windows x64はfailure、全体runはcancelled。Windows baselineは陽性control ReadFile 1 / canary 0でcleanだったが、attack setupが`find-main-window`で停止し、attack WebView assertions未到達。failure summaryは引き続き`count:0;phase:create-window-condition;type:none`（外側の`failure-type=InvalidOperationException`）で、追加したscan exception classificationは原因例外を捕捉できていない。throwing operationは未特定でAC-05未達、gate変更なし。

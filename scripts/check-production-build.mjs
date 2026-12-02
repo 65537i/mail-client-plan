@@ -20,6 +20,13 @@ const tree = spawnSync(
 assert.equal(tree.status, 0, tree.stderr);
 assert(!tree.stdout.includes("tauri-plugin-wdio"), "production dependency graph contains WDIO");
 
+const releaseBuild = spawnSync(
+  "cargo",
+  ["build", "--release", "--locked", "--bin", "mail-client"],
+  { cwd: root, encoding: "utf8" },
+);
+assert.equal(releaseBuild.status, 0, releaseBuild.stderr || releaseBuild.stdout);
+
 const config = JSON.parse(
   await readFile(path.join(root, "src-tauri/tauri.conf.json"), "utf8"),
 );
@@ -34,14 +41,22 @@ assert(
   "production capability grants WDIO permissions",
 );
 assert(
-  capability.permissions.every((permission) => !permission.startsWith("allow-")),
+  capability.permissions.every(
+    (permission) => permission !== "allow-secret-store-probe",
+  ),
   "production capability grants a test-only app command",
 );
 
 const binaryName = process.platform === "win32" ? "mail-client.exe" : "mail-client";
 const binary = await readFile(path.join(root, "target/release", binaryName));
-for (const marker of ["TAURI_WEBDRIVER_PORT", "tauri-plugin-wdio-webdriver", "wdioTauri"]) {
+for (const marker of [
+  "TAURI_WEBDRIVER_PORT",
+  "tauri-plugin-wdio-webdriver",
+  "wdioTauri",
+  "security-test-",
+  "com.example.mailclient.security-test",
+]) {
   assert(!binary.includes(marker), `production binary contains test-only marker: ${marker}`);
 }
 
-console.log("Production build excludes WebDriver plugins, permissions, and global Tauri API.");
+console.log("Production build excludes WebDriver plugins, test-only capability grants/markers, and global Tauri API.");

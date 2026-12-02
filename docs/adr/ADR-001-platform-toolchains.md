@@ -50,6 +50,7 @@ GitHub-hosted runnerの公式一覧でラベルとarchを確認した（2026-11-
 | Vue | 3.5.44 |
 | TypeScript | 6.0.3、strict |
 | Vite | 8.3.4 |
+| actionlint | 1.7.12 |
 | pnpm lock | `pnpm-lock.yaml`、frozen install |
 | Cargo lock | workspace rootの`Cargo.lock`、`--locked` |
 

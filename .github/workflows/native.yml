@@ -72,6 +72,11 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: Test Windows development setup architecture selection
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\ci\windows-dev-setup.test.ps1
+
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
           version: 12.14.0
@@ -166,9 +171,9 @@ jobs:
         if: needs.plan.outputs.mode != 'basic'
         run: pnpm exec tauri build --no-bundle --ci --features security-test --config src-tauri/tauri.security-test.conf.json
 
-      - name: Test TLS authentication boundary
+      - name: Test TLS and Secret Service boundaries
         if: needs.plan.outputs.mode == 'full'
-        run: cargo test -p mail-client --features security-test --test tls_auth_boundary --locked
+        run: cargo test -p mail-client --features security-test --lib --test tls_auth_boundary --locked
 
       - name: Test Japanese FTS5 trigram search
         if: needs.plan.outputs.mode == 'full'

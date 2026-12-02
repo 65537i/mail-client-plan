@@ -5,9 +5,22 @@ import { runInNewContext } from "node:vm";
 
 const sourceSha = "182557978df3afb0a4f5077946ba76564dcd7422";
 const workflowUrl = new URL("../../.github/workflows/windows-arm64-interactive.yml", import.meta.url);
+const actionlintConfigUrl = new URL("../../.github/actionlint.yaml", import.meta.url);
 async function readWorkflow() {
   return (await readFile(workflowUrl, "utf8")).replace(/\r\n/g, "\n");
 }
+
+test("actionlint configuration recognizes the isolated interactive runner label", async () => {
+  const [workflow, config] = await Promise.all([
+    readWorkflow(),
+    readFile(actionlintConfigUrl, "utf8"),
+  ]);
+  assert.match(workflow, /runs-on: \[self-hosted, Windows, ARM64, mail-client-isolated-interactive\]/);
+  assert.match(
+    config.replace(/\r\n/g, "\n"),
+    /^self-hosted-runner:\n  labels:\n    - mail-client-isolated-interactive\n$/,
+  );
+});
 
 test("interactive ARM64 CI: manual opt-in and fixed source authorization precede runner selection", async () => {
   const workflow = await readWorkflow();

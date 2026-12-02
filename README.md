@@ -22,21 +22,28 @@ VS Codeでこのフォルダを開き、Dev Containers拡張から「Reopen in C
 
 ### Windows（Dockerなし）
 
-1. [Node.js 26.13.1 x64](https://nodejs.org/dist/v26.13.1/node-v26.13.1-x64.msi)をインストールし、PowerShellで`npm install --global pnpm@12.14.0`を実行します。
+1. Node.js 26.13.1の[x64](https://nodejs.org/dist/v26.13.1/node-v26.13.1-x64.msi)または[ARM64](https://nodejs.org/dist/v26.13.1/node-v26.13.1-arm64.msi)をインストールし、PowerShellで`npm install --global pnpm@12.14.0`を実行します。
 2. [Rustup](https://www.rust-lang.org/tools/install)をインストールし、次を実行します。
 
    ```powershell
    rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
    ```
 
-3. [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)で「Desktop development with C++」ワークロード（MSVC x64/x86 toolsとWindows SDK）を追加します。[WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)も必要です。
+3. [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)で「Desktop development with C++」ワークロードとWindows SDKを追加します。x64ではMSVC x64/x86 tools、ARM64ではMSVC ARM64 toolsとC++ Clang componentが必要です。ARM64のClang PATH設定は[ADR-001](docs/adr/ADR-001-platform-toolchains.md#windows-arm64ローカル検証)を参照してください。[WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)も必要です。
 4. VS Codeを開き直し、PowerShellで以下を実行します。
 
    ```powershell
    .\scripts\setup-windows-dev.ps1
    ```
 
-このスクリプトは固定版Node/pnpm/Rust、MSVC、WebView2を検査し、`pnpm install --frozen-lockfile`、`cargo fetch --locked`、フロントエンドbuild、Rust workspace testsを実行します。ツールやOSコンポーネントのグローバルインストールは行いません。版が違う場合や前提ツールが不足する場合は、依存を変更せず不足項目を表示して停止します。
+このスクリプトは固定版Node/pnpm/Rust、OSのarchitectureに対応したNode・Rust host・MSVC、WebView2を検査します。ARM64ではさらに`clang.exe`がPATHにあることを確認します。その後`pnpm install --frozen-lockfile`、`cargo fetch --locked`、フロントエンドbuild、Rust workspace testsを実行します。ツールやOSコンポーネントのグローバルインストールは行いません。版が違う場合や前提ツールが不足する場合は、依存を変更せず不足項目を表示して停止します。
+
+GitHub Actions workflowの検査には、固定版actionlintをworkspace内へ取得してチェックサム検証する手順を使います。グローバルPATHやDockerは変更しません。
+
+```powershell
+pnpm run setup:actionlint:windows
+pnpm run check:workflows
+```
 
 開発アプリは`pnpm run tauri dev`で起動します。
 

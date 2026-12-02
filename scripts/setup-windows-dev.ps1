@@ -20,10 +20,38 @@ try {
     return ($output | Out-String).Trim()
   }
 
+  function Get-MsvcComponent([string]$architecture) {
+    switch ($architecture) {
+      "X64" { return "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" }
+      "Arm64" { return "Microsoft.VisualStudio.Component.VC.Tools.ARM64" }
+      default { throw "Windows development supports x64 and ARM64, not $architecture" }
+    }
+  }
+
+  function Get-ToolchainArchitectureIssues([string]$architecture, [string]$nodeArch, [string]$rustInfo) {
+    switch ($architecture) {
+      "X64" { $expectedNode = "x64"; $expectedRust = "x86_64-pc-windows-msvc" }
+      "Arm64" { $expectedNode = "arm64"; $expectedRust = "aarch64-pc-windows-msvc" }
+      default { throw "Windows development supports x64 and ARM64, not $architecture" }
+    }
+
+    if ($nodeArch -cne $expectedNode) {
+      "Node.js must run as $expectedNode on $architecture Windows; found '$nodeArch'"
+    }
+    $hostLines = @($rustInfo -split "`r?`n" | Where-Object { $_ -clike "host:*" })
+    if ($hostLines.Count -ne 1 -or $hostLines[0] -cne "host: $expectedRust") {
+      "Rust host must be $expectedRust on $architecture Windows; check rustup's active toolchain"
+    }
+  }
+
+  $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+  $msvcComponent = Get-MsvcComponent $architecture
+
   $nodeVersion = Get-CommandVersion "node" @("--version")
   if ($nodeVersion -and $nodeVersion -ne "v26.13.1") {
     $issues.Add("Node.js must be v26.13.1; found $nodeVersion")
   }
+  $nodeArch = Get-CommandVersion "node" @("-p", "process.arch")
 
   $pnpmVersion = Get-CommandVersion "pnpm" @("--version")
   if ($pnpmVersion -and $pnpmVersion -ne "12.14.0") {
@@ -34,17 +62,24 @@ try {
   if ($rustVersion -and $rustVersion -notmatch '\b1\.99\.1\b') {
     $issues.Add("Rust must be 1.99.1; found $rustVersion")
   }
+  $rustInfo = Get-CommandVersion "rustc" @("-vV")
+  foreach ($issue in @(Get-ToolchainArchitectureIssues $architecture $nodeArch $rustInfo)) {
+    $issues.Add($issue)
+  }
 
   $null = Get-CommandVersion "cargo" @("--version")
 
   $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
   $hasMsvc = $false
   if (Test-Path $vswhere) {
-    $vsInstall = & $vswhere -latest -products "*" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    $vsInstall = & $vswhere -latest -products "*" -requires $msvcComponent -property installationPath
     $hasMsvc = $LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($vsInstall | Out-String).Trim())
   }
   if (-not $hasMsvc) {
-    $issues.Add("Visual Studio C++ Build Tools (MSVC x64/x86) are missing")
+    $issues.Add("Visual Studio C++ Build Tools for $architecture are missing ($msvcComponent)")
+  }
+  if ($architecture -eq "Arm64" -and -not (Get-Command "clang.exe" -ErrorAction SilentlyContinue)) {
+    $issues.Add("ARM64 build requires clang.exe on PATH; see ADR-001 for the Visual Studio Clang component")
   }
 
   $webViewRoots = @(

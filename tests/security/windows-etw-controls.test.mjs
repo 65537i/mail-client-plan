@@ -63,3 +63,21 @@ test("AC-05 candidate: readiness, zero-loss drain and both canary scenarios are 
   assert.match(wrapper, /\/W4 \/WX/);
   assert.match(wrapper, /finally \{[\s\S]*Remove-Item -LiteralPath \$temporary -Recurse -Force -ErrorAction Stop/);
 });
+
+test("AC-05 candidate: a separate Node process must read the exact positive-control file", () => {
+  assert.match(source, /event->EventHeader\.ProcessId == self\.childPid/);
+  assert.match(source, /fromControlChild && target == Target::control && event\.id == 15/);
+  assert.match(source, /Require\(final\.childRead, "node-etw-read-missing"\)/);
+  assert.match(source, /readFileSync\(process\.argv\[1\]\)/);
+  assert.match(source, /fixture-child-read-false-positive/);
+  assert.match(source, /fixture-child-read-missing/);
+  assert.match(wrapper, /\[switch\]\$NodeReadControl/);
+  assert.match(wrapper, /Node read control requires the untouched scenario/);
+  assert.match(wrapper, /--capture-node-read/);
+  assert.match(wrapper, /\$mode = if \(\$Capture\) \{ "--capture-node-read" \} else \{ "--node-read-fixture" \}[\s\S]*& \$executable \$mode \$node/);
+  assert.match(source, /argc == 3 && wcscmp\(argv\[1\], L"--capture-node-read"\) == 0\)\s*return Capture\(false, argv\[2\]\)/);
+  assert.match(source, /InvalidInvocation\(argc, argc > 1 \? argv\[1\] : nullptr,[\s\S]*argc > 2 \? argv\[2\] : nullptr\)/);
+  assert.match(source, /fixture-capture-node-mode/);
+  assert.match(source, /explicit-mode-argument-count/);
+  assert.match(source, /explicit-mode-value-invalid/);
+});

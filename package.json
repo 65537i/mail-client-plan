@@ -13,6 +13,8 @@
     "build:security-test": "vue-tsc --noEmit && vite build --mode security-test",
     "preview": "vite preview",
     "tauri": "tauri",
+    "setup:actionlint:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-actionlint.ps1",
+    "check:workflows": "node scripts/check-workflows.mjs",
     "check:production-security": "node scripts/check-production-build.mjs",
     "test:security:desktop": "tauri build --no-bundle --ci --features security-test --config src-tauri/tauri.security-test.conf.json && wdio run wdio.security.conf.mjs",
     "test:security:file-access": "node scripts/test-linux-file-access.mjs",

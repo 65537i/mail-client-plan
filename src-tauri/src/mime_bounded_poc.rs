@@ -17,6 +17,7 @@ pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
+    Cancelled,
     RawTooLarge,
     HeaderBlockTooLarge,
     HeaderLineTooLong,
@@ -36,6 +37,7 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Cancelled => "MIME parsing cancelled",
             Self::RawTooLarge => "message exceeds 50 MiB",
             Self::HeaderBlockTooLarge => "message header block exceeds 1 MiB",
             Self::HeaderLineTooLong => "physical header line exceeds 998 octets",
@@ -118,6 +120,7 @@ pub enum TransferEncoding {
 
 #[derive(Debug)]
 pub enum DecodeError {
+    Cancelled,
     InvalidPartIndex,
     MultipartPart,
     NotEncapsulatedMessage,
@@ -135,7 +138,8 @@ pub enum DecodeError {
 impl PartialEq for DecodeError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::InvalidPartIndex, Self::InvalidPartIndex)
+            (Self::Cancelled, Self::Cancelled)
+            | (Self::InvalidPartIndex, Self::InvalidPartIndex)
             | (Self::MultipartPart, Self::MultipartPart)
             | (Self::NotEncapsulatedMessage, Self::NotEncapsulatedMessage)
             | (Self::UnsupportedTransferEncoding, Self::UnsupportedTransferEncoding)
@@ -159,6 +163,7 @@ impl Eq for DecodeError {}
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Cancelled => "MIME decoding cancelled",
             Self::InvalidPartIndex => "MIME part index is invalid",
             Self::MultipartPart => "multipart containers do not have a decodable leaf body",
             Self::NotEncapsulatedMessage => "MIME part is not an encapsulated message",
@@ -238,6 +243,7 @@ struct MultipartFrame {
     current_part_start: Option<usize>,
     parent_part: usize,
     child_depth: usize,
+    default_message: bool,
     closing_seen: bool,
 }
 
@@ -257,6 +263,12 @@ struct ContentType {
 struct DecodeLimits {
     decoded: usize,
     attachment: usize,
+}
+
+struct DecodeContext<'a> {
+    limits: DecodeLimits,
+    diagnostics: &'a mut DecodeDiagnostics,
+    cancelled: &'a mut dyn FnMut() -> bool,
 }
 
 struct BudgetedWriter<'a, W> {
@@ -337,7 +349,7 @@ impl<W: Write> DecodeOutput for BudgetedWriter<'_, W> {
 struct CharsetBudgetedWriter<'a, W> {
     sink: &'a mut W,
     budget: &'a mut DecodeBudget,
-    decoder: Decoder,
+    decoder: CharsetDecoder,
     limits: DecodeLimits,
     is_attachment: bool,
     attachment_bytes: usize,
@@ -345,6 +357,12 @@ struct CharsetBudgetedWriter<'a, W> {
     replacement_detector: ReplacementDetector,
     input: [u8; 1024],
     input_len: usize,
+}
+
+enum CharsetDecoder {
+    Ascii(Decoder),
+    Latin1,
+    Other(Decoder),
 }
 
 #[derive(Default)]
@@ -372,7 +390,7 @@ impl<'a, W: Write> CharsetBudgetedWriter<'a, W> {
     fn new(
         sink: &'a mut W,
         budget: &'a mut DecodeBudget,
-        encoding: &'static Encoding,
+        decoder: CharsetDecoder,
         is_attachment: bool,
         limits: DecodeLimits,
         diagnostics: &'a mut DecodeDiagnostics,
@@ -380,7 +398,7 @@ impl<'a, W: Write> CharsetBudgetedWriter<'a, W> {
         Self {
             sink,
             budget,
-            decoder: encoding.new_decoder_without_bom_handling(),
+            decoder,
             limits,
             is_attachment,
             attachment_bytes: 0,
@@ -395,11 +413,17 @@ impl<'a, W: Write> CharsetBudgetedWriter<'a, W> {
         let mut consumed = 0usize;
         let mut output = [0u8; 4096];
         loop {
-            let (result, read, written) = self.decoder.decode_to_utf8_without_replacement(
-                &self.input[consumed..self.input_len],
-                &mut output,
-                last,
-            );
+            let input = &self.input[consumed..self.input_len];
+            let (result, read, written) = match &mut self.decoder {
+                CharsetDecoder::Ascii(decoder) | CharsetDecoder::Other(decoder) => {
+                    decoder.decode_to_utf8_without_replacement(input, &mut output, last)
+                }
+                CharsetDecoder::Latin1 => (
+                    DecoderResult::InputEmpty,
+                    input.len(),
+                    encoding_rs::mem::convert_latin1_to_utf8(input, &mut output),
+                ),
+            };
             for _ in &output[..written] {
                 if self.is_attachment && self.attachment_bytes >= self.limits.attachment {
                     return Err(DecodeError::AttachmentTooLarge);
@@ -439,6 +463,9 @@ impl<'a, W: Write> CharsetBudgetedWriter<'a, W> {
 
 impl<W: Write> DecodeOutput for CharsetBudgetedWriter<'_, W> {
     fn push(&mut self, byte: u8) -> Result<(), DecodeError> {
+        if matches!(self.decoder, CharsetDecoder::Ascii(_)) && !byte.is_ascii() {
+            return Err(DecodeError::MalformedCharset);
+        }
         if self.budget.decoded_bytes >= self.limits.decoded {
             return Err(DecodeError::DecodedTooLarge);
         }
@@ -454,6 +481,15 @@ impl<W: Write> DecodeOutput for CharsetBudgetedWriter<'_, W> {
 
 impl<'a> Message<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ParseError> {
+        Self::parse_cancellable(raw, &mut || false)
+    }
+
+    /// Checks `cancelled` during header scanning.
+    pub fn parse_cancellable(
+        raw: &'a [u8],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, ParseError> {
+        check_parse_cancelled(cancelled)?;
         if raw.len() > MAX_RAW_BYTES {
             return Err(ParseError::RawTooLarge);
         }
@@ -463,12 +499,14 @@ impl<'a> Message<'a> {
         let mut has_previous_header = false;
 
         loop {
+            check_parse_cancelled(cancelled)?;
             let line = read_line(raw, cursor)?;
             if line.next > MAX_HEADER_BLOCK_BYTES {
                 return Err(ParseError::HeaderBlockTooLarge);
             }
 
             if cursor == line.content_end {
+                check_parse_cancelled(cancelled)?;
                 return Ok(Self {
                     raw,
                     headers_end: line.next,
@@ -503,6 +541,7 @@ impl<'a> Message<'a> {
             cursor = line.next;
 
             loop {
+                check_parse_cancelled(cancelled)?;
                 let continuation = read_line(raw, cursor)?;
                 if continuation.next > MAX_HEADER_BLOCK_BYTES {
                     return Err(ParseError::HeaderBlockTooLarge);
@@ -567,6 +606,17 @@ impl<'a> MimeDocument<'a> {
         nesting_depth: usize,
         structure_budget: &mut StructureBudget,
     ) -> Result<Self, ParseError> {
+        Self::parse_nested_cancellable(raw, nesting_depth, structure_budget, &mut || false)
+    }
+
+    /// Checks `cancelled` during structure scanning. Discard the shared budget on any error.
+    pub fn parse_nested_cancellable(
+        raw: &'a [u8],
+        nesting_depth: usize,
+        structure_budget: &mut StructureBudget,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, ParseError> {
+        check_parse_cancelled(cancelled)?;
         if raw.len() > MAX_RAW_BYTES {
             return Err(ParseError::RawTooLarge);
         }
@@ -575,16 +625,17 @@ impl<'a> MimeDocument<'a> {
         }
 
         let mut parts = Vec::new();
-        let mut pending = Some((0..raw.len(), None, nesting_depth));
+        let mut pending = Some((0..raw.len(), None, nesting_depth, false));
         let mut multipart_stack: Vec<MultipartFrame> = Vec::new();
 
         loop {
-            if let Some((entity_range, parent, nesting_depth)) = pending.take() {
+            check_parse_cancelled(cancelled)?;
+            if let Some((entity_range, parent, nesting_depth, default_message)) = pending.take() {
                 if structure_budget.parts >= MAX_MIME_PARTS {
                     return Err(ParseError::TooManyParts);
                 }
                 let entity = &raw[entity_range.clone()];
-                let message = Message::parse(entity)?;
+                let message = Message::parse_cancellable(entity, cancelled)?;
                 structure_budget.header_bytes = structure_budget
                     .header_bytes
                     .checked_add(message.header_block_range().len())
@@ -597,14 +648,17 @@ impl<'a> MimeDocument<'a> {
                 let part_headers = entity_range.start..entity_range.start + message.headers_end;
                 let part_body =
                     entity_range.start + message.body.start..entity_range.start + message.body.end;
-                let content_type = Header::content_type(&message)?;
-                let transfer_encoding = Header::transfer_encoding(&message)?;
+                let content_type = Header::content_type(&message, cancelled)?;
+                let transfer_encoding = Header::transfer_encoding(&message, cancelled)?;
                 let (kind, boundary, charset, is_text) = match content_type {
                     Some(ContentType {
                         media_type,
                         boundary,
                         charset,
-                    }) if media_type.eq_ignore_ascii_case(b"multipart") => {
+                    }) if media_type
+                        .get(..10)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/")) =>
+                    {
                         let boundary = boundary.ok_or(ParseError::InvalidBoundary)?;
                         let depth = nesting_depth + 1;
                         if depth > MAX_MIME_NESTING {
@@ -612,7 +666,11 @@ impl<'a> MimeDocument<'a> {
                         }
                         (
                             MimePartKind::Multipart,
-                            Some((boundary, depth)),
+                            Some((
+                                boundary,
+                                depth,
+                                media_type.eq_ignore_ascii_case(b"multipart/digest"),
+                            )),
                             charset,
                             false,
                         )
@@ -640,7 +698,13 @@ impl<'a> MimeDocument<'a> {
                             .get(..5)
                             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"text/")),
                     ),
-                    None => (MimePartKind::Leaf, None, None, false),
+                    None if default_message => {
+                        if nesting_depth + 1 > MAX_MIME_NESTING {
+                            return Err(ParseError::NestingTooDeep);
+                        }
+                        (MimePartKind::EncapsulatedMessage, None, None, false)
+                    }
+                    None => (MimePartKind::Leaf, None, None, true),
                 };
                 structure_budget.parts += 1;
                 parts.push(MimePart {
@@ -656,7 +720,8 @@ impl<'a> MimeDocument<'a> {
 
                 match kind {
                     MimePartKind::Multipart => {
-                        let (boundary, child_depth) = boundary.expect("multipart boundary");
+                        let (boundary, child_depth, default_message) =
+                            boundary.expect("multipart boundary");
                         let search_from = part_body.start;
                         multipart_stack.push(MultipartFrame {
                             body: part_body,
@@ -665,6 +730,7 @@ impl<'a> MimeDocument<'a> {
                             current_part_start: None,
                             parent_part: part_index,
                             child_depth,
+                            default_message,
                             closing_seen: false,
                         });
                     }
@@ -675,7 +741,7 @@ impl<'a> MimeDocument<'a> {
                                 | TransferEncoding::EightBit
                                 | TransferEncoding::Binary
                         ) {
-                            pending = Some((part_body, Some(part_index), nesting_depth + 1));
+                            pending = Some((part_body, Some(part_index), nesting_depth + 1, false));
                         }
                     }
                     MimePartKind::Leaf => {}
@@ -686,9 +752,14 @@ impl<'a> MimeDocument<'a> {
             let Some(frame) = multipart_stack.last_mut() else {
                 break;
             };
-            match frame.next_part(raw)? {
+            match frame.next_part(raw, cancelled)? {
                 Some(child) => {
-                    pending = Some((child, Some(frame.parent_part), frame.child_depth));
+                    pending = Some((
+                        child,
+                        Some(frame.parent_part),
+                        frame.child_depth,
+                        frame.default_message,
+                    ));
                 }
                 None => {
                     multipart_stack.pop();
@@ -696,6 +767,7 @@ impl<'a> MimeDocument<'a> {
             }
         }
 
+        check_parse_cancelled(cancelled)?;
         Ok(Self { raw, parts })
     }
 
@@ -754,8 +826,38 @@ impl<'a> MimeDocument<'a> {
         Ok(diagnostics)
     }
 
+    /// Checks `cancelled` during decoding. On cancellation, discard or roll back the sink and
+    /// discard the budget, as for any other decoding error.
+    pub fn decode_part_to_cancellable<W: Write>(
+        &self,
+        part_index: usize,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<DecodeDiagnostics, DecodeError> {
+        let mut diagnostics = DecodeDiagnostics::default();
+        self.decode_part_to_with_context(
+            part_index,
+            is_attachment,
+            budget,
+            sink,
+            &mut DecodeContext {
+                limits: DecodeLimits {
+                    decoded: MAX_DECODED_BYTES,
+                    attachment: MAX_ATTACHMENT_BYTES,
+                },
+                diagnostics: &mut diagnostics,
+                cancelled,
+            },
+        )?;
+        Ok(diagnostics)
+    }
+
     /// Decodes a text or HTML part as strict UTF-8. Missing charset defaults to UTF-8;
-    /// unsupported labels and malformed byte sequences return errors without replacement.
+    /// explicitly declared US-ASCII rejects non-ASCII transfer-decoded bytes. Unsupported labels
+    /// and malformed byte sequences return errors without replacement. ISO-8859-1 is decoded
+    /// distinctly from Windows-1252.
     /// After an error, discard or roll back sink output and discard the budget, which may include
     /// bytes processed before the error.
     pub fn decode_text_part_to<W: Write>(
@@ -793,6 +895,34 @@ impl<'a> MimeDocument<'a> {
         Ok(diagnostics)
     }
 
+    /// Checks `cancelled` during text decoding. On cancellation, discard or roll back the sink
+    /// and discard the budget, as for any other decoding error.
+    pub fn decode_text_part_to_cancellable<W: Write>(
+        &self,
+        part_index: usize,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<DecodeDiagnostics, DecodeError> {
+        let mut diagnostics = DecodeDiagnostics::default();
+        self.decode_text_part_to_with_context(
+            part_index,
+            is_attachment,
+            budget,
+            sink,
+            &mut DecodeContext {
+                limits: DecodeLimits {
+                    decoded: MAX_DECODED_BYTES,
+                    attachment: MAX_ATTACHMENT_BYTES,
+                },
+                diagnostics: &mut diagnostics,
+                cancelled,
+            },
+        )?;
+        Ok(diagnostics)
+    }
+
     fn decode_text_part_to_with_limits<W: Write>(
         &self,
         part_index: usize,
@@ -802,6 +932,28 @@ impl<'a> MimeDocument<'a> {
         limits: DecodeLimits,
         diagnostics: &mut DecodeDiagnostics,
     ) -> Result<(), DecodeError> {
+        self.decode_text_part_to_with_context(
+            part_index,
+            is_attachment,
+            budget,
+            sink,
+            &mut DecodeContext {
+                limits,
+                diagnostics,
+                cancelled: &mut || false,
+            },
+        )
+    }
+
+    fn decode_text_part_to_with_context<W: Write>(
+        &self,
+        part_index: usize,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        context: &mut DecodeContext<'_>,
+    ) -> Result<(), DecodeError> {
+        check_cancelled(context.cancelled)?;
         let part = self
             .parts
             .get(part_index)
@@ -809,34 +961,36 @@ impl<'a> MimeDocument<'a> {
         if !part.is_text {
             return Err(DecodeError::NonTextPart);
         }
-        let encoding = match part.charset.as_deref() {
-            Some(label) => {
-                Encoding::for_label_no_replacement(label).ok_or(DecodeError::UnsupportedCharset)?
+        let decoder = match part.charset.as_deref() {
+            Some(label) if is_ascii_charset(label) => {
+                CharsetDecoder::Ascii(encoding_rs::UTF_8.new_decoder_without_bom_handling())
             }
+            Some(label) if is_latin1_charset(label) => CharsetDecoder::Latin1,
+            Some(label) => CharsetDecoder::Other(
+                Encoding::for_label_no_replacement(label)
+                    .ok_or(DecodeError::UnsupportedCharset)?
+                    .new_decoder_without_bom_handling(),
+            ),
             None => {
-                diagnostics.charset_defaulted_to_utf8 = true;
-                encoding_rs::UTF_8
+                context.diagnostics.charset_defaulted_to_utf8 = true;
+                CharsetDecoder::Other(encoding_rs::UTF_8.new_decoder_without_bom_handling())
             }
         };
         let body = &self.raw[part.body.clone()];
         if part.transfer_encoding == TransferEncoding::QuotedPrintable {
-            diagnose_quoted_printable(body, diagnostics);
+            diagnose_quoted_printable(body, context.diagnostics, context.cancelled)?;
         }
-        let mut output =
-            CharsetBudgetedWriter::new(sink, budget, encoding, is_attachment, limits, diagnostics);
-        match part.transfer_encoding {
-            TransferEncoding::SevenBit => {
-                if body.iter().any(|byte| *byte > 0x7f) {
-                    return Err(DecodeError::MalformedTransferEncoding);
-                }
-                output.extend(body)?;
-            }
-            TransferEncoding::EightBit | TransferEncoding::Binary => output.extend(body)?,
-            TransferEncoding::Base64 => decode_base64(body, &mut output)?,
-            TransferEncoding::QuotedPrintable => decode_quoted_printable(body, &mut output)?,
-            TransferEncoding::Other => return Err(DecodeError::UnsupportedTransferEncoding),
-        }
-        output.finish()
+        let mut output = CharsetBudgetedWriter::new(
+            sink,
+            budget,
+            decoder,
+            is_attachment,
+            context.limits,
+            context.diagnostics,
+        );
+        decode_transfer(body, part.transfer_encoding, &mut output, context.cancelled)?;
+        output.finish()?;
+        check_cancelled(context.cancelled)
     }
 
     /// Decodes a message/rfc822 part's transfer encoding for a subsequent
@@ -849,6 +1003,59 @@ impl<'a> MimeDocument<'a> {
         budget: &mut DecodeBudget,
         sink: &mut W,
     ) -> Result<(), DecodeError> {
+        let mut diagnostics = DecodeDiagnostics::default();
+        self.decode_encapsulated_part_to_with_context(
+            part_index,
+            is_attachment,
+            budget,
+            sink,
+            &mut DecodeContext {
+                limits: DecodeLimits {
+                    decoded: MAX_DECODED_BYTES,
+                    attachment: MAX_ATTACHMENT_BYTES,
+                },
+                diagnostics: &mut diagnostics,
+                cancelled: &mut || false,
+            },
+        )
+    }
+
+    /// Checks `cancelled` during an encapsulated message's transfer decoding. On cancellation,
+    /// discard or roll back the sink and discard the budget, as for any decoding error.
+    pub fn decode_encapsulated_part_to_cancellable<W: Write>(
+        &self,
+        part_index: usize,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(), DecodeError> {
+        let mut diagnostics = DecodeDiagnostics::default();
+        self.decode_encapsulated_part_to_with_context(
+            part_index,
+            is_attachment,
+            budget,
+            sink,
+            &mut DecodeContext {
+                limits: DecodeLimits {
+                    decoded: MAX_DECODED_BYTES,
+                    attachment: MAX_ATTACHMENT_BYTES,
+                },
+                diagnostics: &mut diagnostics,
+                cancelled,
+            },
+        )
+    }
+
+    fn decode_encapsulated_part_to_with_context<W: Write>(
+        &self,
+        part_index: usize,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        context: &mut DecodeContext<'_>,
+    ) -> Result<(), DecodeError> {
+        check_cancelled(context.cancelled)?;
         let part = self
             .parts
             .get(part_index)
@@ -856,7 +1063,7 @@ impl<'a> MimeDocument<'a> {
         if part.kind != MimePartKind::EncapsulatedMessage {
             return Err(DecodeError::NotEncapsulatedMessage);
         }
-        self.decode_part_to(part_index, is_attachment, budget, sink)
+        self.decode_non_multipart_part_to_with_context(part, is_attachment, budget, sink, context)
     }
 
     fn decode_part_to_with_limits<W: Write>(
@@ -868,6 +1075,28 @@ impl<'a> MimeDocument<'a> {
         limits: DecodeLimits,
         diagnostics: &mut DecodeDiagnostics,
     ) -> Result<(), DecodeError> {
+        self.decode_part_to_with_context(
+            part_index,
+            is_attachment,
+            budget,
+            sink,
+            &mut DecodeContext {
+                limits,
+                diagnostics,
+                cancelled: &mut || false,
+            },
+        )
+    }
+
+    fn decode_part_to_with_context<W: Write>(
+        &self,
+        part_index: usize,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        context: &mut DecodeContext<'_>,
+    ) -> Result<(), DecodeError> {
+        check_cancelled(context.cancelled)?;
         let part = self
             .parts
             .get(part_index)
@@ -876,24 +1105,25 @@ impl<'a> MimeDocument<'a> {
             return Err(DecodeError::MultipartPart);
         }
 
+        self.decode_non_multipart_part_to_with_context(part, is_attachment, budget, sink, context)
+    }
+
+    fn decode_non_multipart_part_to_with_context<W: Write>(
+        &self,
+        part: &MimePart,
+        is_attachment: bool,
+        budget: &mut DecodeBudget,
+        sink: &mut W,
+        context: &mut DecodeContext<'_>,
+    ) -> Result<(), DecodeError> {
         let body = &self.raw[part.body.clone()];
         if part.transfer_encoding == TransferEncoding::QuotedPrintable {
-            diagnose_quoted_printable(body, diagnostics);
+            diagnose_quoted_printable(body, context.diagnostics, context.cancelled)?;
         }
-        let mut output = BudgetedWriter::new(sink, budget, is_attachment, limits);
-        match part.transfer_encoding {
-            TransferEncoding::SevenBit => {
-                if body.iter().any(|byte| *byte > 0x7f) {
-                    return Err(DecodeError::MalformedTransferEncoding);
-                }
-                output.extend(body)?;
-            }
-            TransferEncoding::EightBit | TransferEncoding::Binary => output.extend(body)?,
-            TransferEncoding::Base64 => decode_base64(body, &mut output)?,
-            TransferEncoding::QuotedPrintable => decode_quoted_printable(body, &mut output)?,
-            TransferEncoding::Other => return Err(DecodeError::UnsupportedTransferEncoding),
-        }
-        output.finish()
+        let mut output = BudgetedWriter::new(sink, budget, is_attachment, context.limits);
+        decode_transfer(body, part.transfer_encoding, &mut output, context.cancelled)?;
+        output.finish()?;
+        check_cancelled(context.cancelled)
     }
 }
 
@@ -928,14 +1158,23 @@ impl MimePart {
 }
 
 impl MultipartFrame {
-    fn next_part(&mut self, raw: &[u8]) -> Result<Option<Range<usize>>, ParseError> {
+    fn next_part(
+        &mut self,
+        raw: &[u8],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Range<usize>>, ParseError> {
         if self.closing_seen {
             return Ok(None);
         }
 
         loop {
-            let delimiter =
-                Header::find_boundary(raw, self.search_from, self.body.end, &self.boundary);
+            let delimiter = Header::find_boundary(
+                raw,
+                self.search_from,
+                self.body.end,
+                &self.boundary,
+                cancelled,
+            )?;
             let Some(delimiter) = delimiter else {
                 return Err(ParseError::IncompleteMultipart);
             };
@@ -968,10 +1207,13 @@ impl<'a> Header<'a> {
         self.name
     }
 
-    fn transfer_encoding(message: &Message<'_>) -> Result<TransferEncoding, ParseError> {
+    fn transfer_encoding(
+        message: &Message<'_>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<TransferEncoding, ParseError> {
         let mut selected = None;
-        for header in message.headers() {
-            let header = header?;
+        let mut headers = message.headers();
+        while let Some(header) = headers.next_cancellable(cancelled)? {
             if header
                 .name
                 .eq_ignore_ascii_case(b"content-transfer-encoding")
@@ -979,8 +1221,8 @@ impl<'a> Header<'a> {
                 if selected.is_some() {
                     return Err(ParseError::InvalidTransferEncoding);
                 }
-                let value = header.unfolded_value();
-                let value = trim_ascii_whitespace(&value);
+                let value = header.unfolded_value_cancellable(cancelled)?;
+                let value = trim_ascii_whitespace_cancellable(&value, cancelled)?;
                 let encoding = if value.eq_ignore_ascii_case(b"7bit") {
                     TransferEncoding::SevenBit
                 } else if value.eq_ignore_ascii_case(b"8bit") {
@@ -991,7 +1233,9 @@ impl<'a> Header<'a> {
                     TransferEncoding::Base64
                 } else if value.eq_ignore_ascii_case(b"quoted-printable") {
                     TransferEncoding::QuotedPrintable
-                } else if !value.is_empty() && value.iter().copied().all(is_field_name_byte) {
+                } else if !value.is_empty()
+                    && all_bytes_cancellable(value, cancelled, is_field_name_byte)?
+                {
                     TransferEncoding::Other
                 } else {
                     return Err(ParseError::InvalidTransferEncoding);
@@ -999,20 +1243,26 @@ impl<'a> Header<'a> {
                 selected = Some(encoding);
             }
         }
+        check_parse_cancelled(cancelled)?;
         Ok(selected.unwrap_or(TransferEncoding::SevenBit))
     }
 
-    fn content_type(message: &Message<'_>) -> Result<Option<ContentType>, ParseError> {
+    fn content_type(
+        message: &Message<'_>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<ContentType>, ParseError> {
         let mut selected = None;
-        for header in message.headers() {
-            let header = header?;
+        let mut headers = message.headers();
+        while let Some(header) = headers.next_cancellable(cancelled)? {
             if header.name.eq_ignore_ascii_case(b"content-type") {
                 if selected.is_some() {
                     return Err(ParseError::InvalidContentType);
                 }
-                selected = Some(Self::parse_content_type(&header.unfolded_value())?);
+                let value = header.unfolded_value_cancellable(cancelled)?;
+                selected = Some(Self::parse_content_type(&value, cancelled)?);
             }
         }
+        check_parse_cancelled(cancelled)?;
         let Some(ContentType {
             media_type,
             boundary,
@@ -1029,7 +1279,7 @@ impl<'a> Header<'a> {
             let boundary = boundary.ok_or(ParseError::InvalidBoundary)?;
             Self::validate_boundary(&boundary)?;
             Ok(Some(ContentType {
-                media_type: b"multipart".to_vec(),
+                media_type,
                 boundary: Some(boundary),
                 charset,
             }))
@@ -1042,19 +1292,23 @@ impl<'a> Header<'a> {
         }
     }
 
-    fn parse_content_type(value: &[u8]) -> Result<ContentType, ParseError> {
+    fn parse_content_type(
+        value: &[u8],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<ContentType, ParseError> {
         let mut cursor = 0usize;
         while value.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            check_parse_cancelled_at(cursor, cancelled)?;
             cursor += 1;
         }
         let media_start = cursor;
         while value.get(cursor).is_some_and(|byte| *byte != b';') {
+            check_parse_cancelled_at(cursor, cancelled)?;
             cursor += 1;
         }
-        let media_end = value[media_start..cursor]
-            .iter()
-            .rposition(|byte| !byte.is_ascii_whitespace())
-            .map_or(media_start, |offset| media_start + offset + 1);
+        let media_end =
+            rposition_non_whitespace_cancellable(&value[media_start..cursor], cancelled)?
+                .map_or(media_start, |offset| media_start + offset + 1);
         let media_type = value[media_start..media_end].to_vec();
         let mut media_type_parts = media_type.split(|byte| *byte == b'/');
         let top_level = media_type_parts.next().unwrap_or_default();
@@ -1062,8 +1316,8 @@ impl<'a> Header<'a> {
         if top_level.is_empty()
             || subtype.is_empty()
             || media_type_parts.next().is_some()
-            || !top_level.iter().copied().all(is_field_name_byte)
-            || !subtype.iter().copied().all(is_field_name_byte)
+            || !all_bytes_cancellable(top_level, cancelled, is_field_name_byte)?
+            || !all_bytes_cancellable(subtype, cancelled, is_field_name_byte)?
         {
             return Err(ParseError::InvalidContentType);
         }
@@ -1071,8 +1325,10 @@ impl<'a> Header<'a> {
         let mut boundary = None;
         let mut charset = None;
         while cursor < value.len() {
+            check_parse_cancelled_at(cursor, cancelled)?;
             cursor += 1;
             while value.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                check_parse_cancelled_at(cursor, cancelled)?;
                 cursor += 1;
             }
             let name_start = cursor;
@@ -1080,28 +1336,32 @@ impl<'a> Header<'a> {
                 .get(cursor)
                 .is_some_and(|byte| *byte != b'=' && *byte != b';')
             {
+                check_parse_cancelled_at(cursor, cancelled)?;
                 cursor += 1;
             }
             if value.get(cursor) != Some(&b'=') {
                 while value.get(cursor).is_some_and(|byte| *byte != b';') {
+                    check_parse_cancelled_at(cursor, cancelled)?;
                     cursor += 1;
                 }
                 continue;
             }
-            let name_end = value[name_start..cursor]
-                .iter()
-                .rposition(|byte| !byte.is_ascii_whitespace())
-                .map_or(name_start, |offset| name_start + offset + 1);
+            let name_end =
+                rposition_non_whitespace_cancellable(&value[name_start..cursor], cancelled)?
+                    .map_or(name_start, |offset| name_start + offset + 1);
             cursor += 1;
             while value.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                check_parse_cancelled_at(cursor, cancelled)?;
                 cursor += 1;
             }
 
-            let parameter = if value.get(cursor) == Some(&b'"') {
+            let quoted = value.get(cursor) == Some(&b'"');
+            let parameter = if quoted {
                 cursor += 1;
                 let mut parameter = Vec::new();
                 let mut closed = false;
                 while let Some(byte) = value.get(cursor).copied() {
+                    check_parse_cancelled_at(cursor, cancelled)?;
                     cursor += 1;
                     match byte {
                         b'\\' => {
@@ -1129,15 +1389,15 @@ impl<'a> Header<'a> {
             } else {
                 let start = cursor;
                 while value.get(cursor).is_some_and(|byte| *byte != b';') {
+                    check_parse_cancelled_at(cursor, cancelled)?;
                     cursor += 1;
                 }
-                let end = value[start..cursor]
-                    .iter()
-                    .rposition(|byte| !byte.is_ascii_whitespace())
+                let end = rposition_non_whitespace_cancellable(&value[start..cursor], cancelled)?
                     .map_or(start, |offset| start + offset + 1);
                 value[start..end].to_vec()
             };
             while value.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                check_parse_cancelled_at(cursor, cancelled)?;
                 cursor += 1;
             }
             if cursor < value.len() && value[cursor] != b';' {
@@ -1151,10 +1411,9 @@ impl<'a> Header<'a> {
                 }
             } else if name.eq_ignore_ascii_case(b"charset")
                 && (parameter.is_empty()
-                    || !parameter
-                        .iter()
-                        .copied()
-                        .all(|byte| byte.is_ascii() && is_field_name_byte(byte))
+                    || !all_bytes_cancellable(&parameter, cancelled, |byte| {
+                        is_field_name_byte(byte) || (quoted && byte == b':')
+                    })?
                     || charset.replace(parameter).is_some())
             {
                 return Err(ParseError::InvalidContentType);
@@ -1196,18 +1455,36 @@ impl<'a> Header<'a> {
         Ok(())
     }
 
-    fn find_boundary(raw: &[u8], start: usize, end: usize, boundary: &[u8]) -> Option<Delimiter> {
+    fn find_boundary(
+        raw: &[u8],
+        start: usize,
+        end: usize,
+        boundary: &[u8],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Delimiter>, ParseError> {
         let mut line_start = start;
         while line_start < end {
-            let remaining = &raw[line_start..end];
-            let newline = remaining.iter().position(|byte| *byte == b'\n');
-            let line_after = newline.map_or(end, |offset| line_start + offset + 1);
-            let mut line_end = newline.map_or(end, |offset| line_start + offset);
+            let mut cursor = line_start;
+            let mut newline = None;
+            while cursor < end {
+                check_parse_cancelled(cancelled)?;
+                let chunk_end = (cursor + PARSE_CHECK_INTERVAL).min(end);
+                if let Some(offset) = raw[cursor..chunk_end]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                {
+                    newline = Some(cursor + offset);
+                    break;
+                }
+                cursor = chunk_end;
+            }
+            let line_after = newline.map_or(end, |position| position + 1);
+            let mut line_end = newline.unwrap_or(end);
             if line_end > line_start && raw[line_end - 1] == b'\r' {
                 line_end -= 1;
             }
             let line = &raw[line_start..line_end];
-            let marker = boundary.len().checked_add(2)?;
+            let marker = boundary.len() + 2;
             if line.len() >= marker && &line[..2] == b"--" && &line[2..marker] == boundary {
                 let suffix = &line[marker..];
                 let (closing, padding) = if suffix.starts_with(b"--") {
@@ -1215,12 +1492,20 @@ impl<'a> Header<'a> {
                 } else {
                     (false, suffix)
                 };
-                if padding.iter().all(|byte| *byte == b' ' || *byte == b'\t') {
-                    return Some(Delimiter {
+                let mut valid = true;
+                for chunk in padding.chunks(PARSE_CHECK_INTERVAL) {
+                    check_parse_cancelled(cancelled)?;
+                    if !chunk.iter().all(|byte| *byte == b' ' || *byte == b'\t') {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    return Ok(Some(Delimiter {
                         line_start,
                         after_line: line_after,
                         closing,
-                    });
+                    }));
                 }
             }
             if newline.is_none() {
@@ -1228,7 +1513,7 @@ impl<'a> Header<'a> {
             }
             line_start = line_after;
         }
-        None
+        Ok(None)
     }
 
     fn trim_preceding_line_ending(raw: &[u8], start: usize, end: usize) -> usize {
@@ -1274,24 +1559,62 @@ impl<'a> Header<'a> {
 
         unfolded
     }
+
+    fn unfolded_value_cancellable(
+        &self,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<u8>, ParseError> {
+        let mut unfolded =
+            Vec::with_capacity(self.raw_value.len().min(MAX_UNFOLDED_HEADER_VALUE_BYTES));
+        let mut cursor = 0usize;
+
+        while cursor < self.raw_value.len() {
+            check_parse_cancelled(cancelled)?;
+            let scan_end = (cursor + PARSE_CHECK_INTERVAL).min(self.raw_value.len());
+            let segment = &self.raw_value[cursor..scan_end];
+            let line_end = segment
+                .iter()
+                .position(|byte| *byte == b'\r' || *byte == b'\n')
+                .unwrap_or(segment.len());
+            unfolded.extend_from_slice(&segment[..line_end]);
+            cursor += line_end;
+
+            if cursor < self.raw_value.len() {
+                if self.raw_value[cursor] == b'\r' && self.raw_value.get(cursor + 1) == Some(&b'\n')
+                {
+                    cursor += 2;
+                } else {
+                    cursor += 1;
+                }
+            }
+        }
+
+        Ok(unfolded)
+    }
 }
 
 impl<'a> Iterator for Headers<'a> {
     type Item = Result<Header<'a>, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.next_cancellable(&mut || false).transpose()
+    }
+}
+
+impl<'a> Headers<'a> {
+    fn next_cancellable(
+        &mut self,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Header<'a>>, ParseError> {
         while self.cursor < self.headers_end {
+            check_parse_cancelled(cancelled)?;
             let start = self.cursor;
-            let line = match read_line(self.raw, start) {
-                Ok(line) => line,
-                Err(error) => {
-                    self.cursor = self.headers_end;
-                    return Some(Err(error));
-                }
-            };
+            let line = read_line(self.raw, start).inspect_err(|_| {
+                self.cursor = self.headers_end;
+            })?;
             if start == line.content_end {
                 self.cursor = line.next;
-                return None;
+                return Ok(None);
             }
             if self.raw[start] == b' ' || self.raw[start] == b'\t' {
                 self.cursor = line.next;
@@ -1303,7 +1626,7 @@ impl<'a> Iterator for Headers<'a> {
                 .position(|byte| *byte == b':')
             else {
                 self.cursor = self.headers_end;
-                return Some(Err(ParseError::InvalidHeaderName));
+                return Err(ParseError::InvalidHeaderName);
             };
             let colon = start + colon_offset;
             let name = &self.raw[start..colon];
@@ -1315,13 +1638,10 @@ impl<'a> Iterator for Headers<'a> {
                 if self.cursor >= self.headers_end {
                     break;
                 }
-                let continuation = match read_line(self.raw, self.cursor) {
-                    Ok(line) => line,
-                    Err(error) => {
-                        self.cursor = self.headers_end;
-                        return Some(Err(error));
-                    }
-                };
+                check_parse_cancelled(cancelled)?;
+                let continuation = read_line(self.raw, self.cursor).inspect_err(|_| {
+                    self.cursor = self.headers_end;
+                })?;
                 if self.cursor == continuation.content_end {
                     break;
                 }
@@ -1333,13 +1653,76 @@ impl<'a> Iterator for Headers<'a> {
                 self.cursor = continuation.next;
             }
 
-            return Some(Ok(Header {
+            return Ok(Some(Header {
                 name,
                 raw_value: &self.raw[value_start..value_end],
             }));
         }
-        None
+        Ok(None)
     }
+}
+
+const PARSE_CHECK_INTERVAL: usize = 1024;
+
+fn check_parse_cancelled(cancelled: &mut dyn FnMut() -> bool) -> Result<(), ParseError> {
+    if cancelled() {
+        Err(ParseError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_parse_cancelled_at(
+    offset: usize,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), ParseError> {
+    if offset.is_multiple_of(PARSE_CHECK_INTERVAL) {
+        check_parse_cancelled(cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn all_bytes_cancellable(
+    bytes: &[u8],
+    cancelled: &mut dyn FnMut() -> bool,
+    predicate: impl Fn(u8) -> bool,
+) -> Result<bool, ParseError> {
+    for (offset, byte) in bytes.iter().copied().enumerate() {
+        check_parse_cancelled_at(offset, cancelled)?;
+        if !predicate(byte) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn rposition_non_whitespace_cancellable(
+    bytes: &[u8],
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<usize>, ParseError> {
+    for (offset, byte) in bytes.iter().copied().enumerate().rev() {
+        check_parse_cancelled_at(offset, cancelled)?;
+        if !byte.is_ascii_whitespace() {
+            return Ok(Some(offset));
+        }
+    }
+    Ok(None)
+}
+
+fn trim_ascii_whitespace_cancellable<'a>(
+    bytes: &'a [u8],
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<&'a [u8], ParseError> {
+    let mut start = 0;
+    while bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
+        check_parse_cancelled_at(start, cancelled)?;
+        start += 1;
+    }
+    let Some(end) = rposition_non_whitespace_cancellable(&bytes[start..], cancelled)? else {
+        return Ok(&bytes[start..start]);
+    };
+    Ok(&bytes[start..start + end + 1])
 }
 
 fn read_line(raw: &[u8], start: usize) -> Result<Line, ParseError> {
@@ -1397,22 +1780,98 @@ fn is_field_name_byte(byte: u8) -> bool {
         )
 }
 
-fn trim_ascii_whitespace(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[1..];
-    }
-    while value.last().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[..value.len() - 1];
-    }
-    value
+fn is_ascii_charset(label: &[u8]) -> bool {
+    [
+        &b"us-ascii"[..],
+        b"ascii",
+        b"iso-ir-6",
+        b"ansi_x3.4-1968",
+        b"ansi_x3.4-1986",
+        b"iso_646.irv:1991",
+        b"iso646-us",
+        b"us",
+        b"ibm367",
+        b"cp367",
+        b"csascii",
+    ]
+    .iter()
+    .any(|alias| label.eq_ignore_ascii_case(alias))
 }
 
-fn decode_base64<O: DecodeOutput>(input: &[u8], output: &mut O) -> Result<(), DecodeError> {
+fn is_latin1_charset(label: &[u8]) -> bool {
+    [
+        &b"iso-8859-1"[..],
+        b"iso_8859-1:1987",
+        b"iso-ir-100",
+        b"iso_8859-1",
+        b"latin1",
+        b"l1",
+        b"ibm819",
+        b"cp819",
+        b"csisolatin1",
+        b"iso8859-1",
+        b"iso88591",
+    ]
+    .iter()
+    .any(|alias| label.eq_ignore_ascii_case(alias))
+}
+
+const DECODE_CHECK_INTERVAL: usize = 1024;
+
+fn check_cancelled(cancelled: &mut dyn FnMut() -> bool) -> Result<(), DecodeError> {
+    if cancelled() {
+        Err(DecodeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn decode_transfer<O: DecodeOutput>(
+    input: &[u8],
+    encoding: TransferEncoding,
+    output: &mut O,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), DecodeError> {
+    match encoding {
+        TransferEncoding::SevenBit => {
+            for chunk in input.chunks(DECODE_CHECK_INTERVAL) {
+                check_cancelled(cancelled)?;
+                if chunk.iter().any(|byte| !byte.is_ascii()) {
+                    return Err(DecodeError::MalformedTransferEncoding);
+                }
+            }
+            for chunk in input.chunks(DECODE_CHECK_INTERVAL) {
+                check_cancelled(cancelled)?;
+                output.extend(chunk)?;
+            }
+            Ok(())
+        }
+        TransferEncoding::EightBit | TransferEncoding::Binary => {
+            for chunk in input.chunks(DECODE_CHECK_INTERVAL) {
+                check_cancelled(cancelled)?;
+                output.extend(chunk)?;
+            }
+            Ok(())
+        }
+        TransferEncoding::Base64 => decode_base64(input, output, cancelled),
+        TransferEncoding::QuotedPrintable => decode_quoted_printable(input, output, cancelled),
+        TransferEncoding::Other => Err(DecodeError::UnsupportedTransferEncoding),
+    }
+}
+
+fn decode_base64<O: DecodeOutput>(
+    input: &[u8],
+    output: &mut O,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), DecodeError> {
     let mut quartet = [0u8; 4];
     let mut quartet_len = 0usize;
     let mut padded = false;
 
-    for byte in input.iter().copied() {
+    for (index, byte) in input.iter().copied().enumerate() {
+        if index % DECODE_CHECK_INTERVAL == 0 {
+            check_cancelled(cancelled)?;
+        }
         if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
             continue;
         }
@@ -1479,14 +1938,25 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn diagnose_quoted_printable(input: &[u8], diagnostics: &mut DecodeDiagnostics) {
+fn diagnose_quoted_printable(
+    input: &[u8],
+    diagnostics: &mut DecodeDiagnostics,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), DecodeError> {
     let mut line_start = 0usize;
-    while line_start < input.len() {
-        let newline = input[line_start..]
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        check_cancelled(cancelled)?;
+        let chunk_end = (cursor + DECODE_CHECK_INTERVAL).min(input.len());
+        let newline = input[cursor..chunk_end]
             .iter()
             .position(|byte| *byte == b'\n')
-            .map(|offset| line_start + offset);
-        let mut line_end = newline.unwrap_or(input.len());
+            .map(|offset| cursor + offset);
+        if newline.is_none() && chunk_end < input.len() {
+            cursor = chunk_end;
+            continue;
+        }
+        let mut line_end = newline.unwrap_or(chunk_end);
         let crlf = line_end > line_start && input[line_end - 1] == b'\r';
         if crlf {
             line_end -= 1;
@@ -1502,19 +1972,24 @@ fn diagnose_quoted_printable(input: &[u8], diagnostics: &mut DecodeDiagnostics) 
             diagnostics.quoted_printable_soft_break_lf_only = true;
         }
 
-        let Some(newline) = newline else {
-            break;
-        };
-        line_start = newline + 1;
+        cursor = newline.map_or(chunk_end, |newline| newline + 1);
+        line_start = cursor;
     }
+    Ok(())
 }
 
 fn decode_quoted_printable<O: DecodeOutput>(
     input: &[u8],
     output: &mut O,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<(), DecodeError> {
     let mut cursor = 0usize;
+    let mut next_check = 0usize;
     while cursor < input.len() {
+        if cursor >= next_check {
+            check_cancelled(cancelled)?;
+            next_check = cursor + DECODE_CHECK_INTERVAL;
+        }
         if input[cursor] != b'=' {
             output.push(input[cursor])?;
             cursor += 1;
@@ -1548,6 +2023,433 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn ac04_structure_cancellation_checks_headers_and_keeps_raw_source() {
+        let mut raw = b"Subject: example\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(&b" folded\r\n"[..], 100).flatten());
+        raw.extend_from_slice(b"\r\nbody");
+        let original = raw.clone();
+        assert!(matches!(
+            Message::parse_cancellable(&raw, &mut || true),
+            Err(ParseError::Cancelled)
+        ));
+
+        let checks = Cell::new(0);
+        let mut budget = StructureBudget::new();
+        let result = MimeDocument::parse_nested_cancellable(&raw, 0, &mut budget, &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 12
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert_eq!(checks.get(), 12);
+        assert_eq!(raw, original);
+        assert_eq!(budget.parts(), 0);
+    }
+
+    #[test]
+    fn ac04_structure_cancellation_checks_long_metadata_values() {
+        let mut content_type = b"Content-Type: text/plain; x=".to_vec();
+        let value = vec![b'a'; 8192];
+        content_type.extend_from_slice(&value[..900]);
+        content_type.extend_from_slice(b"\r\n");
+        for chunk in value[900..].chunks(900) {
+            content_type.push(b' ');
+            content_type.extend_from_slice(chunk);
+            content_type.extend_from_slice(b"\r\n");
+        }
+        content_type.extend_from_slice(b"\r\nbody");
+        let message = Message::parse(&content_type).unwrap();
+        let checks = Cell::new(0);
+        let result = Header::content_type(&message, &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert_eq!(checks.get(), 4);
+
+        let mut transfer_encoding = b"Content-Transfer-Encoding: ".to_vec();
+        let value = vec![b' '; 8192];
+        transfer_encoding.extend_from_slice(&value[..900]);
+        transfer_encoding.extend_from_slice(b"\r\n");
+        for chunk in value[900..].chunks(900) {
+            transfer_encoding.push(b' ');
+            transfer_encoding.extend_from_slice(chunk);
+            transfer_encoding.extend_from_slice(b"\r\n");
+        }
+        transfer_encoding.extend_from_slice(b"\r\nbody");
+        let message = Message::parse(&transfer_encoding).unwrap();
+        let checks = Cell::new(0);
+        let result = Header::transfer_encoding(&message, &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert_eq!(checks.get(), 4);
+    }
+
+    #[test]
+    fn ac04_header_unfold_cancellation_is_bounded_and_preserves_output() {
+        let mut raw = b"X-Value: ".to_vec();
+        let value = vec![b'a'; 8192];
+        raw.extend_from_slice(&value[..900]);
+        raw.extend_from_slice(b"\r\n");
+        for chunk in value[900..].chunks(900) {
+            raw.push(b' ');
+            raw.extend_from_slice(chunk);
+            raw.extend_from_slice(b"\n");
+        }
+        raw.extend_from_slice(b"\r\nbody");
+
+        let message = Message::parse(&raw).unwrap();
+        let header = message.headers().next().unwrap().unwrap();
+        let expected = header.unfolded_value();
+        assert_eq!(
+            header.unfolded_value_cancellable(&mut || false).unwrap(),
+            expected
+        );
+        assert_eq!(expected.len(), 8192 + 10);
+
+        let checks = Cell::new(0);
+        let result = header.unfolded_value_cancellable(&mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert_eq!(checks.get(), 4);
+    }
+
+    #[test]
+    fn ac04_structure_cancellation_checks_long_multipart_lines_and_padding() {
+        let mut raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 8192));
+        raw.extend_from_slice(b"\r\n--x--\r\n");
+        let checks = Cell::new(0);
+        let mut budget = StructureBudget::new();
+        let result = MimeDocument::parse_nested_cancellable(&raw, 0, &mut budget, &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 30
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert_eq!(checks.get(), 30);
+        assert_eq!(budget.parts(), 1);
+
+        let mut padding = b"--x".to_vec();
+        padding.extend(std::iter::repeat_n(b' ', 8192));
+        padding.extend_from_slice(b"\r\n");
+        let checks = Cell::new(0);
+        let result = Header::find_boundary(&padding, 0, padding.len(), b"x", &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 11
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert_eq!(checks.get(), 11);
+    }
+
+    #[test]
+    fn ac04_structure_cancellation_stops_between_multipart_children() {
+        let mut raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n".to_vec();
+        for _ in 0..20 {
+            raw.extend_from_slice(b"--x\r\n\r\nbody\r\n");
+        }
+        raw.extend_from_slice(b"--x--\r\n");
+        let checks = Cell::new(0);
+        let mut budget = StructureBudget::new();
+        let result = MimeDocument::parse_nested_cancellable(&raw, 0, &mut budget, &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() == 55
+        });
+        assert!(matches!(result, Err(ParseError::Cancelled)));
+        assert!(budget.parts() > 1 && budget.parts() < 21);
+        assert!(budget.header_bytes() > 0);
+    }
+
+    #[test]
+    fn ac04_cancellable_boundary_scan_preserves_line_and_padding_rules() {
+        for (raw, start, after, closing) in [
+            (&b"preamble\n--x \t\n"[..], 9, 15, false),
+            (&b"--x-not-a-boundary\r\n--x-- \t"[..], 20, 27, true),
+            (&b"--x\r"[..], 0, 4, false),
+        ] {
+            let delimiter = Header::find_boundary(raw, 0, raw.len(), b"x", &mut || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(delimiter.line_start, start);
+            assert_eq!(delimiter.after_line, after);
+            assert_eq!(delimiter.closing, closing);
+        }
+    }
+
+    #[test]
+    fn ac04_cancellable_structure_preserves_boundary_and_budget_semantics() {
+        let mut raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 1023));
+        raw.extend_from_slice(b"\r\n--x\r\n\r\nbody\r\n--x--\r\n");
+        let expected = MimeDocument::parse(&raw).unwrap();
+        let mut budget = StructureBudget::new();
+        let actual =
+            MimeDocument::parse_nested_cancellable(&raw, 0, &mut budget, &mut || false).unwrap();
+        assert_eq!(actual.parts().len(), expected.parts().len());
+        assert_eq!(budget.parts(), 2);
+        for (index, (left, right)) in actual.parts().iter().zip(expected.parts()).enumerate() {
+            assert_eq!(left.kind(), right.kind());
+            assert_eq!(left.parent(), right.parent());
+            assert_eq!(left.header_range(), right.header_range());
+            assert_eq!(left.body_range(), right.body_range());
+            assert_eq!(actual.part_body(index), expected.part_body(index));
+        }
+        assert_eq!(actual.part_body(1), Some(&b"body"[..]));
+
+        let incomplete = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nbody";
+        assert!(matches!(
+            MimeDocument::parse_nested_cancellable(
+                incomplete,
+                0,
+                &mut StructureBudget::new(),
+                &mut || false
+            ),
+            Err(ParseError::IncompleteMultipart)
+        ));
+    }
+
+    struct CancellingSink<'a> {
+        cancelled: &'a Cell<bool>,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for CancellingSink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            self.cancelled.set(true);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ac04_decode_cancellation_discards_partial_output_and_budget() {
+        let mut raw =
+            b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+                .to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 4096));
+        let document = MimeDocument::parse(&raw).unwrap();
+        for text in [false, true] {
+            let cancelled = Cell::new(false);
+            let mut sink = CancellingSink {
+                cancelled: &cancelled,
+                bytes: Vec::new(),
+            };
+            let mut budget = DecodeBudget::new();
+            let mut check = || cancelled.get();
+            let result = if text {
+                document.decode_text_part_to_cancellable(
+                    0,
+                    false,
+                    &mut budget,
+                    &mut sink,
+                    &mut check,
+                )
+            } else {
+                document.decode_part_to_cancellable(0, false, &mut budget, &mut sink, &mut check)
+            };
+            assert_eq!(result, Err(DecodeError::Cancelled));
+            assert_eq!(sink.bytes.len(), 1024);
+            assert!(budget.decoded_bytes() > 0);
+
+            let mut output = Vec::new();
+            let mut budget = DecodeBudget::new();
+            assert_eq!(
+                document.decode_part_to_cancellable(
+                    0,
+                    false,
+                    &mut budget,
+                    &mut output,
+                    &mut || true
+                ),
+                Err(DecodeError::Cancelled)
+            );
+            assert!(output.is_empty());
+            assert_eq!(budget.decoded_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn ac04_encapsulated_decode_cancellation_preserves_sink_and_budget_contract() {
+        let raw = include_bytes!("../fuzz/corpus/mime_bounded/encoded_message_long.eml");
+        let document = MimeDocument::parse(raw).unwrap();
+
+        let mut expected = Vec::new();
+        let mut expected_budget = DecodeBudget::new();
+        document
+            .decode_encapsulated_part_to(0, false, &mut expected_budget, &mut expected)
+            .unwrap();
+        let mut expected_message = b"Subject: fuzz seed\r\n\r\n".to_vec();
+        expected_message.extend(std::iter::repeat_n(b'a', 4096));
+        assert_eq!(expected, expected_message);
+
+        let mut actual = Vec::new();
+        let mut actual_budget = DecodeBudget::new();
+        document
+            .decode_encapsulated_part_to_cancellable(
+                0,
+                false,
+                &mut actual_budget,
+                &mut actual,
+                &mut || false,
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual_budget.decoded_bytes(),
+            expected_budget.decoded_bytes()
+        );
+
+        let mut output = Vec::new();
+        let mut budget = DecodeBudget::new();
+        assert_eq!(
+            document.decode_encapsulated_part_to_cancellable(
+                0,
+                false,
+                &mut budget,
+                &mut output,
+                &mut || true
+            ),
+            Err(DecodeError::Cancelled)
+        );
+        assert!(output.is_empty());
+        assert_eq!(budget.decoded_bytes(), 0);
+
+        let cancelled = Cell::new(false);
+        let mut sink = CancellingSink {
+            cancelled: &cancelled,
+            bytes: Vec::new(),
+        };
+        let mut budget = DecodeBudget::new();
+        assert_eq!(
+            document.decode_encapsulated_part_to_cancellable(
+                0,
+                false,
+                &mut budget,
+                &mut sink,
+                &mut || cancelled.get()
+            ),
+            Err(DecodeError::Cancelled)
+        );
+        assert!(!sink.bytes.is_empty());
+        assert!(sink.bytes.len() < expected.len());
+        assert!(budget.decoded_bytes() >= sink.bytes.len());
+        assert!(budget.decoded_bytes() < expected.len());
+
+        let plain = MimeDocument::parse(b"Content-Type: text/plain\r\n\r\nbody").unwrap();
+        assert_eq!(
+            plain.decode_encapsulated_part_to_cancellable(
+                0,
+                false,
+                &mut DecodeBudget::new(),
+                &mut Vec::new(),
+                &mut || false
+            ),
+            Err(DecodeError::NotEncapsulatedMessage)
+        );
+    }
+
+    #[test]
+    fn ac04_decode_cancellation_checks_input_without_output() {
+        for (encoding, body, cancel_at) in [
+            ("base64", vec![b' '; 4096], 3),
+            ("quoted-printable", vec![b'a'; 4096], 3),
+            ("quoted-printable", b"=\r\n".repeat(2048), 2051),
+        ] {
+            let mut raw = format!("Content-Transfer-Encoding: {encoding}\r\n\r\n").into_bytes();
+            raw.extend(body);
+            let document = MimeDocument::parse(&raw).unwrap();
+            let checks = Cell::new(0);
+            let mut check = || {
+                checks.set(checks.get() + 1);
+                checks.get() >= cancel_at
+            };
+            let mut output = Vec::new();
+            let mut budget = DecodeBudget::new();
+            assert_eq!(
+                document.decode_part_to_cancellable(0, false, &mut budget, &mut output, &mut check),
+                Err(DecodeError::Cancelled),
+                "{encoding}, {cancel_at}"
+            );
+            assert_eq!(checks.get(), cancel_at);
+            assert!(output.is_empty());
+            assert_eq!(budget.decoded_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn ac04_decode_cancellation_checks_after_final_sink_write() {
+        let document = MimeDocument::parse(b"Content-Type: text/plain\r\n\r\nshort").unwrap();
+        let cancelled = Cell::new(false);
+        let mut sink = CancellingSink {
+            cancelled: &cancelled,
+            bytes: Vec::new(),
+        };
+        assert_eq!(
+            document.decode_text_part_to_cancellable(
+                0,
+                false,
+                &mut DecodeBudget::new(),
+                &mut sink,
+                &mut || cancelled.get()
+            ),
+            Err(DecodeError::Cancelled)
+        );
+        assert_eq!(sink.bytes, b"short");
+    }
+
+    #[test]
+    fn ac04_cancellable_decode_preserves_quoted_printable_diagnostics_at_chunk_boundaries() {
+        let mut raw = b"Content-Transfer-Encoding: quoted-printable\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 1022));
+        raw.extend_from_slice(b" \r\n");
+        raw.extend(std::iter::repeat_n(b'b', 1023));
+        raw.extend_from_slice(b"=\nend");
+        let document = MimeDocument::parse(&raw).unwrap();
+        let mut expected = Vec::new();
+        let expected_diagnostics = document
+            .decode_part_to_with_diagnostics(0, false, &mut DecodeBudget::new(), &mut expected)
+            .unwrap();
+        assert!(expected_diagnostics.quoted_printable_trailing_whitespace_unencoded);
+        assert!(expected_diagnostics.quoted_printable_soft_break_lf_only);
+
+        let mut actual = Vec::new();
+        let diagnostics = document
+            .decode_part_to_cancellable(
+                0,
+                false,
+                &mut DecodeBudget::new(),
+                &mut actual,
+                &mut || false,
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(diagnostics, expected_diagnostics);
+    }
+
+    #[test]
+    fn ac04_cancellable_seven_bit_rejects_high_bits_before_output() {
+        let mut raw = b"Content-Transfer-Encoding: 7bit\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 2048));
+        raw.push(0x80);
+        let document = MimeDocument::parse(&raw).unwrap();
+        let mut output = Vec::new();
+        let mut budget = DecodeBudget::new();
+        assert_eq!(
+            document.decode_part_to_cancellable(0, false, &mut budget, &mut output, &mut || false),
+            Err(DecodeError::MalformedTransferEncoding)
+        );
+        assert!(output.is_empty());
+        assert_eq!(budget.decoded_bytes(), 0);
+    }
 
     #[test]
     fn scans_headers_and_keeps_body_as_a_borrowed_range() {
@@ -1884,6 +2786,82 @@ mod tests {
     }
 
     #[test]
+    fn defaults_missing_content_type_in_messages_and_multipart_children() {
+        let root = MimeDocument::parse(b"Subject: example\r\n\r\nplain text").unwrap();
+        let mut output = Vec::new();
+        let diagnostics = root
+            .decode_text_part_to_with_diagnostics(0, false, &mut DecodeBudget::new(), &mut output)
+            .unwrap();
+        assert_eq!(output, b"plain text");
+        assert!(diagnostics.charset_defaulted_to_utf8);
+
+        let raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nbody\r\n--x\r\nContent-Type: application/octet-stream\r\n\r\ndata\r\n--x--\r\n";
+        let document = MimeDocument::parse(raw).unwrap();
+        let mut output = Vec::new();
+        document
+            .decode_text_part_to(1, false, &mut DecodeBudget::new(), &mut output)
+            .unwrap();
+        assert_eq!(output, b"body");
+        assert_eq!(
+            document.decode_text_part_to(2, false, &mut DecodeBudget::new(), &mut Vec::new()),
+            Err(DecodeError::NonTextPart)
+        );
+    }
+
+    #[test]
+    fn digest_defaults_only_direct_children_to_encapsulated_messages() {
+        let raw = b"Content-Type: Multipart/Digest; boundary=x\r\n\r\n--x\r\n\r\nSubject: nested\r\n\r\nnested body\r\n--x\r\nContent-Type: text/plain\r\n\r\nexplicit text\r\n--x\r\nContent-Type: multipart/mixed; boundary=y\r\n\r\n--y\r\n\r\nmixed body\r\n--y--\r\n--x--\r\n";
+        let document = MimeDocument::parse(raw).unwrap();
+        let parts = document.parts();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[1].kind(), MimePartKind::EncapsulatedMessage);
+        assert_eq!(parts[2].parent(), Some(1));
+        for (index, expected) in [
+            (2, &b"nested body"[..]),
+            (3, &b"explicit text"[..]),
+            (5, &b"mixed body"[..]),
+        ] {
+            let mut output = Vec::new();
+            document
+                .decode_text_part_to(index, false, &mut DecodeBudget::new(), &mut output)
+                .unwrap();
+            assert_eq!(output, expected);
+        }
+        assert_eq!(
+            document.decode_text_part_to(1, false, &mut DecodeBudget::new(), &mut Vec::new()),
+            Err(DecodeError::NonTextPart)
+        );
+
+        assert!(matches!(
+            MimeDocument::parse_nested(raw, 29, &mut StructureBudget::new()),
+            Err(ParseError::NestingTooDeep)
+        ));
+    }
+
+    #[test]
+    fn digest_default_encapsulated_message_can_be_transfer_decoded() {
+        let raw = b"Content-Type: multipart/digest; boundary=x\r\n\r\n--x\r\nContent-Transfer-Encoding: base64\r\n\r\nU3ViamVjdDogbmVzdGVkDQoNCmJvZHk=\r\n--x--\r\n";
+        let mut structure = StructureBudget::new();
+        let document = MimeDocument::parse_nested(raw, 0, &mut structure).unwrap();
+        assert_eq!(document.parts().len(), 2);
+        assert_eq!(
+            document.parts()[1].kind(),
+            MimePartKind::EncapsulatedMessage
+        );
+        let mut decoded = Vec::new();
+        document
+            .decode_encapsulated_part_to(1, false, &mut DecodeBudget::new(), &mut decoded)
+            .unwrap();
+        let nested = MimeDocument::parse_nested(&decoded, 2, &mut structure).unwrap();
+        let mut output = Vec::new();
+        nested
+            .decode_text_part_to(0, false, &mut DecodeBudget::new(), &mut output)
+            .unwrap();
+        assert_eq!(output, b"body");
+        assert_eq!(structure.parts(), 3);
+    }
+
+    #[test]
     fn decodes_declared_text_charsets_incrementally_and_rejects_malformed_bytes() {
         let mut raw =
             b"Content-Type: text/plain; charset=shift_jis\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
@@ -1929,6 +2907,195 @@ mod tests {
                 message.decode_text_part_to(0, false, &mut DecodeBudget::new(), &mut Vec::new()),
                 Err(DecodeError::MalformedCharset)
             ));
+        }
+    }
+
+    #[test]
+    fn ac04_explicit_ascii_rejects_non_ascii_after_transfer_decoding() {
+        for label in [
+            "US-ASCII",
+            "ascii",
+            "iso-ir-6",
+            "ANSI_X3.4-1968",
+            "ANSI_X3.4-1986",
+            "\"ISO_646.irv:1991\"",
+            "ISO646-US",
+            "us",
+            "IBM367",
+            "cp367",
+            "csASCII",
+        ] {
+            let raw = format!(
+                "Content-Type: text/plain; charset={label}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20world"
+            );
+            let document = MimeDocument::parse(raw.as_bytes()).unwrap();
+            let mut output = Vec::new();
+            let mut budget = DecodeBudget::new();
+            let diagnostics = document
+                .decode_text_part_to_with_diagnostics(0, false, &mut budget, &mut output)
+                .unwrap();
+            assert_eq!(output, b"Hello world", "{label}");
+            assert_eq!(budget.decoded_bytes(), 22, "{label}");
+            assert!(!diagnostics.charset_defaulted_to_utf8, "{label}");
+
+            for (transfer, body) in [
+                ("quoted-printable", "=80"),
+                ("base64", "gA=="),
+                ("quoted-printable", "=C3=A9"),
+            ] {
+                let raw = format!(
+                    "Content-Type: text/plain; charset={label}\r\nContent-Transfer-Encoding: {transfer}\r\n\r\n{body}"
+                );
+                let document = MimeDocument::parse(raw.as_bytes()).unwrap();
+                assert_eq!(
+                    document.decode_text_part_to(
+                        0,
+                        false,
+                        &mut DecodeBudget::new(),
+                        &mut Vec::new()
+                    ),
+                    Err(DecodeError::MalformedCharset),
+                    "{label}, {transfer}, {body}"
+                );
+            }
+        }
+
+        assert!(matches!(
+            MimeDocument::parse(b"Content-Type: text/plain; charset=ISO_646.irv:1991\r\n\r\nbody"),
+            Err(ParseError::InvalidContentType)
+        ));
+        let document = MimeDocument::parse(
+            b"Content-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\x80",
+        )
+        .unwrap();
+        assert_eq!(
+            document.decode_text_part_to(0, false, &mut DecodeBudget::new(), &mut Vec::new()),
+            Err(DecodeError::MalformedCharset)
+        );
+        let mut raw_output = Vec::new();
+        document
+            .decode_part_to(0, false, &mut DecodeBudget::new(), &mut raw_output)
+            .unwrap();
+        assert_eq!(raw_output, b"\x80");
+
+        let mut raw = b"Content-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 1024));
+        raw.push(0x80);
+        let document = MimeDocument::parse(&raw).unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            document.decode_text_part_to(0, false, &mut DecodeBudget::new(), &mut output),
+            Err(DecodeError::MalformedCharset)
+        );
+        assert_eq!(output, vec![b'a'; 1024]);
+    }
+
+    #[test]
+    fn ac04_ascii_preserves_decode_and_attachment_budgets() {
+        let document =
+            MimeDocument::parse(b"Content-Type: text/plain; charset=us-ascii\r\n\r\nabc").unwrap();
+        for (decoded, attachment, expected) in [
+            (6, 3, Ok(())),
+            (5, 3, Err(DecodeError::DecodedTooLarge)),
+            (6, 2, Err(DecodeError::AttachmentTooLarge)),
+        ] {
+            let mut output = Vec::new();
+            let result = document.decode_text_part_to_with_limits(
+                0,
+                true,
+                &mut DecodeBudget::new(),
+                &mut output,
+                DecodeLimits {
+                    decoded,
+                    attachment,
+                },
+                &mut DecodeDiagnostics::default(),
+            );
+            assert_eq!(result, expected);
+            if result.is_ok() {
+                assert_eq!(output, b"abc");
+            } else {
+                assert!(output.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ac04_latin1_aliases_decode_all_octets_without_windows_1252_substitution() {
+        let expected = (0u8..=255).map(char::from).collect::<String>().into_bytes();
+        for label in [
+            "ISO-8859-1",
+            "\"ISO_8859-1:1987\"",
+            "iso-ir-100",
+            "ISO_8859-1",
+            "latin1",
+            "l1",
+            "IBM819",
+            "CP819",
+            "csISOLatin1",
+            "iso8859-1",
+            "iso88591",
+        ] {
+            let mut raw = format!(
+                "Content-Type: text/plain; charset={label}\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+            )
+            .into_bytes();
+            raw.extend(0u8..=255);
+            let document = MimeDocument::parse(&raw).unwrap();
+            let mut output = Vec::new();
+            let mut budget = DecodeBudget::new();
+            let diagnostics = document
+                .decode_text_part_to_with_diagnostics(0, false, &mut budget, &mut output)
+                .unwrap();
+            assert_eq!(output, expected, "{label}");
+            assert_eq!(budget.decoded_bytes(), 256 + expected.len(), "{label}");
+            assert!(!diagnostics.charset_defaulted_to_utf8, "{label}");
+            assert!(!diagnostics.replacement_character_present, "{label}");
+        }
+
+        for (transfer, body) in [("base64", "gA=="), ("quoted-printable", "=80")] {
+            let raw = format!(
+                "Content-Type: text/plain; charset=ISO-8859-1\r\nContent-Transfer-Encoding: {transfer}\r\n\r\n{body}"
+            );
+            let document = MimeDocument::parse(raw.as_bytes()).unwrap();
+            let mut output = Vec::new();
+            document
+                .decode_text_part_to(0, false, &mut DecodeBudget::new(), &mut output)
+                .unwrap();
+            assert_eq!(output, "\u{80}".as_bytes(), "{transfer}");
+        }
+    }
+
+    #[test]
+    fn ac04_latin1_expansion_and_chunks_respect_shared_budgets() {
+        let mut raw = b"Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(0x80, 1025));
+        let document = MimeDocument::parse(&raw).unwrap();
+        for (decoded, attachment, expected) in [
+            (3075, 2050, Ok(())),
+            (3074, 2050, Err(DecodeError::DecodedTooLarge)),
+            (3075, 2049, Err(DecodeError::AttachmentTooLarge)),
+        ] {
+            let mut output = Vec::new();
+            let mut budget = DecodeBudget::new();
+            let result = document.decode_text_part_to_with_limits(
+                0,
+                true,
+                &mut budget,
+                &mut output,
+                DecodeLimits {
+                    decoded,
+                    attachment,
+                },
+                &mut DecodeDiagnostics::default(),
+            );
+            assert_eq!(result, expected);
+            assert!(output.len() <= attachment);
+            assert!(budget.decoded_bytes() <= decoded);
+            if result.is_ok() {
+                assert_eq!(output, "\u{80}".repeat(1025).as_bytes());
+                assert_eq!(budget.decoded_bytes(), 3075);
+            }
         }
     }
 
