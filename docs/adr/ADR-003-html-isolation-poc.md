@@ -38,7 +38,7 @@
 | main-window IPC | 明示permission付き`security_probe`をtrusted main UIから呼び出し成功 |
 | file URLを含むHTML | 合成canaryへのmeta refresh / image probeを含む。run 9では全4 runnerでiframe再navigationなし。run 11のLinux syscall監査ではcanary pathへのfile syscall 0件 |
 | Windows / macOS WebView | run 9でWindows 2025 x64、macOS 14 arm64、macOS 15 Intelの実WebViewにてscript / HTTP / navigation / iframe境界を確認。OS-level file access直接観測は未実施 |
-| Linux file-access syscall監査 | GitHub Actions native run 11で、合成canaryを含むWebView試験を`strace -ff -e trace=%file`下で実行。実Tauri appを含む88 processでcanary pathへのfile syscall 0件 |
+| Linux file-access syscall監査 | GitHub Actions native run 11で、合成canaryを含むWebView試験を`strace -ff -e trace=%file`下で実行。実Tauri appを含む88 processでcanary pathへのfile syscall 0件。2026-12-02の[Run 690](https://github.com/65537i/mail-client-plan/actions/runs/46932463256)（`3d05536`、hosted `ubuntu-24.04-arm`、full）でも、実binaryの観測を必須とした89 processでcanary full-path一致0件、hostile fixture注入後のprobe request 0件。判定はtrace行のfull-path文字列一致で、dirfd相対accessの網羅やADR-001の実機検証を示さない |
 
 Linux PoCの結果はこの環境のWebKitGTKに限る。AC-05全体の合格やsanitizer不要の根拠にはしない。ローカルHTTP probeのrequest countとWebView navigation / top DOM変化 / IPC結果を確認し、Linux CIではOS syscall監査で合成canaryへのアクセス試行が0件であることを確認した。
 
