@@ -204,6 +204,8 @@ encoded `message/rfc822`のBase64経路を直接通す4096-byte synthetic payloa
 
 2026-12-02注記: 上記の「Ubuntu 24.04 ARM64 WSL」実行環境は`wsl.exe -l -v`でVERSION 1、`/proc/version`が`Linux version 4.4.0-26100-Microsoft`のWSL1であり、Linux kernel上の実行ではない。これらのfuzz・test結果はWSL1 ARM64 user-mode harness evidenceに限定し、ADR-001のUbuntu ARM64実機やhosted `ubuntu-24.04-arm` runnerでの結果とみなさない。
 
+2026-12-03 UTCのnative Windows ARM64では、現行fuzz workspaceの`cargo check --manifest-path src-tauri/fuzz/Cargo.toml --locked`、全target Clippy `-D warnings`、format checkが成功した。runtime試行はcargo-fuzz 0.13.2 / Rust nightly 1.102.0を使用。既定AddressSanitizerは`aarch64-pc-windows-msvc`でunsupportedとして拒否された。`--sanitizer none`へ切り替えてもMSVC linkで`__start/__stop___sancov_cntrs`と`__start/__stop___sancov_pcs`が未解決となり、fuzz executableを生成できなかったためcampaignは開始していない。これはWindows ARM64の現toolchainでのharness実行制限であり、MIME実装のpass/fail evidenceではない。ASanなしのcoverage-guided fuzzingも成立していないため、runtimeを検証済みと扱わない。
+
 ### MIME PoC license / distribution review
 
 `cargo metadata --all-features --locked`と各固定crateのregistry sourceを照合した。これはSPDX metadata・同梱license file・featureによる依存分離の確認であり、全アプリのSBOM監査、法的意見、配布承認ではない。
@@ -254,6 +256,11 @@ bounded-onlyの通常依存treeには`encoding_rs`とそのMIT / Apache系補助
 | SMTP lost / truncated final response | Linux arm64で2ケース成功。sinkは本文とDATA終端を受信済みだが、clientに最終受理応答はなく、statusなし・transient/permanentのいずれでもないエラーとなる。単一send呼び出し中と切断後250msの観測で再接続なし。CRLF未完の250も成功扱いにしない。SMTP候補testは計5件成功、対象clippy成功 |
 | SMTP TLS / 認証境界（AC-06） | Linux arm64で8ケース成功（暗黙TLS / 必須STARTTLSの成功2、証明書不可信2、hostname不一致2、STARTTLS拒否 / 未advertise各1）。成功時のみ暗号化後AUTH 1回、否定経路は認証0回。既存5件を含めSMTP 13 tests、対象clippy成功。IMAP 8 + 汎用TLS 3とのfeature併用でも計24 tests成功 |
 | SMTP TLS本文送信（AC-12 / 13の前提） | Linux arm64で6ケース成功（暗黙TLS / 必須STARTTLSそれぞれ250受理、550拒否、最終応答消失）。合成本文は各1件、認証・envelope・DATAは暗号化後各1回。lost replyではstatusなしのエラーで成功扱いにせず、250ms内の再接続なし。既存分を含めSMTP 19 testsと対象clippy成功。永続OutboxやSent保存の試験ではない |
+| Windows ARM64 rerun | 2026-12-03 UTCにnative Windows ARM64でSMTP候補19/19 testsと同feature / targetのClippy `-D warnings`が成功。合成loopback sinkによる候補API検証であり、実provider・永続Outbox・再起動後のunknown回復・Sent APPENDやAC-12/13/14全体は未検証 |
+| MIME candidate Windows ARM64 rerun | 2026-12-03 UTCにCIと同じ`mime-parser-compare-poc` targetをnative Windows ARM64で実行し、unit 46 + MIME candidate 72 + parser comparison 19 = 137 tests成功。同feature / targetsのClippy `-D warnings`も成功。合成fixture上のparser/adapter検証であり、実メール一般の耐性、解析中の資源制限、製品統合、AC-04完了は未検証 |
+| MIME candidate Windows ARM64 current-worktree revalidation | 2026-12-05 UTCに`cargo fmt --all -- --check`、`cargo test -j 1 -p mail-client --features mime-parser-compare-poc --lib --test mime_candidate --test mime_parser_compare --locked --quiet`（46 + 72 + 19 = 137 tests）、同feature / targetsのClippy `-D warnings`がnative Windows ARM64で成功。合成fixtureの回帰確認に限り、既知のsilent data-loss / diagnostics / resource-limit blocker、製品接続、AC-04合格を解消しない |
+| Bounded MIME Windows ARM64 rerun | 2026-12-03 UTCに`mime-bounded-poc --lib` unit 41/41をnative Windows ARM64で再実行し、同featureのClippy `-D warnings`も成功。上限・取消などの合成unit契約であり、fuzz runtimeや実メール全般の耐性・製品接続・AC-04完了を証明しない |
+| Bounded MIME WSL1 ARM64 retry | 2026-12-03 UTC、sourceとCargo targetをWSL homeへ置き、現行sourceのコピー一致を確認してunit 41/41と対象Clippy `-D warnings`が成功。sourceが`/mnt/c`上にあった直前試行のTauri build script ENOMEMは再現せず、shimは使用していない。WSL1 user-mode結果でありnative Linux kernel / hosted runnerやAC-04の合格ではない |
 | 3OS build / CI | workflow matrixに同じin-memory testを追加。GitHub Actions未実行 |
 
 ## 未達・採用gate
@@ -377,6 +384,7 @@ bounded-onlyの通常依存treeには`encoding_rs`とそのMIT / Apache系補助
 - 配布sourceのparse.rsでparse_fetchesがtake_while(filter)を使い、filter_syncはResponse::Done { tag, .. }のtagだけを見て除外することを確認。NO / BADのstatusがcallerへ届かない。imap_stream.rsではbufferが空のEOFをNoneとするため、complete FETCHの後に完了tagが来ないケースも成功終端と区別できない。literal途中EOFの既存error試験は引き続き成功する。
 - 評価testsはcandidate_limitationの名前で現状の欠陥をassertする。これは採用gateを緩和せず、検出した非対応機能を記録するPoCである。固定版のこのAPI経路は本番採用不可。上流修正 / 別API / 別候補でtag付きOKと欠落時errorを明示取得できるまで採用しない。NO後にNOOP成功を確認しても元FETCHの成功証明にならず、代替策にしない。変更はtest fixtureと文書のみ、registry sourceや依存版は変更していない。
 - Linux arm64で新規2 tests（NO / BAD / EOFの3 scenario）を含むunit5 + IMAP12 + MIME42 = 59 tests、対象clippy / format / diff成功。ただし2件は欠陥を再現した成功でありAC-04や候補採用の合格ではない。3OS runtime・実サーバ・永続化は未検証。既存のliteral読込中size / cancellation / prefix保持の未達も維持する。
+- 2026-12-03 UTCにcurrent worktreeをnative Windows ARM64で`cargo test -j 1 -p mail-client --features imap-poc,mime-poc --test imap_candidate --locked --quiet`により53/53再検証し、同targetのfeature付きClippyも`-D warnings`で成功。これは合成候補test targetのWindows ARM64 build/runtime証拠であり、既知のFETCH完了status blockerを解消せず、実サーバや採用gateの合格を意味しない。
 
 ### IMAP本文取得とMIMEの接続PoC
 

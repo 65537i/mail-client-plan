@@ -47,6 +47,16 @@ test("AC-05: rejects canary access from any process", () => {
   }
 });
 
+test("AC-05: exact-canary close events remain unexpected events", () => {
+  const trace = header + controlEvent +
+    `"10:00:00.0000003","System","4","IRP_MJ_CLOSE","${canaryPath}","SUCCESS",""\r\n`;
+  assert.throws(() => verify(trace), /1 unexpected event/);
+  assert.deepEqual(
+    inspectWindowsFileTrace(trace, canaryPath, controlPath, excludedPath).canaryEvents,
+    [{ processName: "System", operation: "IRP_MJ_CLOSE" }],
+  );
+});
+
 test("AC-05: control-file System events cannot hide attack-canary activity", () => {
   const trace = header + controlEvent +
     `"10:00:00.0000003","System","4","CreateFileMapping","${controlPath}","SUCCESS",""\r\n`;

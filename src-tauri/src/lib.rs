@@ -49,13 +49,44 @@ fn secret_store_probe(
         }
     };
 
-    let result = match operation.as_str() {
+    secret_store_operation(&entry, &operation, value.as_deref())
+}
+
+#[cfg(feature = "security-test")]
+trait SecretStoreEntry {
+    fn set_password(&self, password: &str) -> Result<(), String>;
+    fn get_password(&self) -> Result<String, String>;
+    fn delete_credential(&self) -> Result<(), String>;
+}
+
+#[cfg(feature = "security-test")]
+impl SecretStoreEntry for keyring::Entry {
+    fn set_password(&self, password: &str) -> Result<(), String> {
+        keyring::Entry::set_password(self, password).map_err(|error| error.to_string())
+    }
+
+    fn get_password(&self) -> Result<String, String> {
+        keyring::Entry::get_password(self).map_err(|error| error.to_string())
+    }
+
+    fn delete_credential(&self) -> Result<(), String> {
+        keyring::Entry::delete_credential(self).map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(feature = "security-test")]
+fn secret_store_operation(
+    entry: &impl SecretStoreEntry,
+    operation: &str,
+    value: Option<&str>,
+) -> SecretStoreProbeResult {
+    let result = match operation {
         "store" => {
             let Some(secret) = value else {
                 return SecretStoreProbeResult::Error("test secret is required".to_string());
             };
             entry
-                .set_password(&secret)
+                .set_password(secret)
                 .map(|()| "stored".to_string())
                 .map_err(|error| format!("secure store write failed: {error}"))
         }
@@ -81,6 +112,104 @@ fn secret_store_probe(
 enum SecretStoreProbeResult {
     Success(String),
     Error(String),
+}
+
+#[cfg(all(test, feature = "security-test"))]
+mod secret_store_rejection_tests {
+    use std::cell::RefCell;
+
+    use super::{
+        SecretStoreEntry, SecretStoreProbeResult, secret_store_operation, secret_store_probe,
+    };
+
+    #[derive(Default)]
+    struct RefusingEntry {
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl SecretStoreEntry for RefusingEntry {
+        fn set_password(&self, _password: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push("store");
+            Err("access denied".to_string())
+        }
+
+        fn get_password(&self) -> Result<String, String> {
+            self.calls.borrow_mut().push("read");
+            Err("access denied".to_string())
+        }
+
+        fn delete_credential(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("delete");
+            Err("access denied".to_string())
+        }
+    }
+
+    #[test]
+    fn access_denied_is_reported_without_fallback_or_other_operations() {
+        let cases = [
+            ("store", "secure store write failed: access denied"),
+            ("read", "secure store read failed: access denied"),
+            ("delete", "secure store delete failed: access denied"),
+        ];
+
+        for (operation, expected_error) in cases {
+            let entry = RefusingEntry::default();
+            let result = secret_store_operation(
+                &entry,
+                operation,
+                Some("SYNTHETIC-SECRET-STORE-ACCESS-DENIED"),
+            );
+            match result {
+                SecretStoreProbeResult::Error(message) => assert_eq!(message, expected_error),
+                SecretStoreProbeResult::Success(_) => {
+                    panic!("{operation} must not succeed after store access is denied")
+                }
+            }
+            assert_eq!(*entry.calls.borrow(), [operation]);
+        }
+    }
+
+    #[test]
+    fn missing_synthetic_secret_is_rejected_before_backend_access() {
+        let entry = RefusingEntry::default();
+        let result = secret_store_operation(&entry, "store", None);
+
+        match result {
+            SecretStoreProbeResult::Error(message) => {
+                assert_eq!(message, "test secret is required")
+            }
+            SecretStoreProbeResult::Success(_) => panic!("missing secret must not be stored"),
+        }
+        assert!(entry.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn invalid_synthetic_ids_are_rejected_before_keyring_entry_creation() {
+        let invalid_ids = [
+            String::new(),
+            "../not-a-test-id".to_string(),
+            "contains spaces".to_string(),
+            "underscore_is_not_allowed".to_string(),
+            "non-ascii-é".to_string(),
+            "x".repeat(65),
+        ];
+
+        for run_id in invalid_ids {
+            let result = secret_store_probe(
+                "store".to_string(),
+                run_id,
+                Some("SYNTHETIC-SECRET-STORE-INVALID-ID".to_string()),
+            );
+            match result {
+                SecretStoreProbeResult::Error(message) => {
+                    assert_eq!(message, "invalid synthetic test identifier")
+                }
+                SecretStoreProbeResult::Success(_) => {
+                    panic!("invalid synthetic test identifier must be rejected")
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "security-test", target_os = "linux"))]

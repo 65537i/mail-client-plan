@@ -847,6 +847,18 @@ test("AC-05: capture inspection is bounded, read-only and precedes control reads
   assert.match(driver, /slice\(0, 2048\)/);
 });
 
+test("AC-05: capture diagnostics timestamp the pre-control inspection stages", async () => {
+  const driver = await readFile(
+    new URL("../../scripts/test-windows-file-access.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    driver,
+    /checkpoint=capture-ready[\s\S]*checkpoint=inspection-start[\s\S]*checkpoint=inspection-complete[\s\S]*checkpoint=filter-verified[\s\S]*checkpoint=positive-control-start/,
+  );
+  assert.doesNotMatch(driver, /checkpoint=[^;`]*\$\{/);
+});
+
 test("AC-05: capture readiness precedes both controls and WDIO without a fixed startup delay", async () => {
   const source = await readFile(new URL("../../scripts/test-windows-file-access.mjs", import.meta.url), "utf8");
   assert.match(

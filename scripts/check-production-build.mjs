@@ -11,14 +11,14 @@ const tree = spawnSync(
     "--manifest-path",
     "src-tauri/Cargo.toml",
     "--locked",
-    "--no-default-features",
     "-e",
-    "normal",
+    "features",
   ],
   { cwd: root, encoding: "utf8" },
 );
 assert.equal(tree.status, 0, tree.stderr);
 assert(!tree.stdout.includes("tauri-plugin-wdio"), "production dependency graph contains WDIO");
+assert(!tree.stdout.includes('tauri feature "devtools"'), "production dependency graph enables Tauri devtools");
 
 const releaseBuild = spawnSync(
   "cargo",
@@ -32,6 +32,10 @@ const config = JSON.parse(
 );
 assert.deepEqual(config.app.security.capabilities, ["default"]);
 assert.notEqual(config.app.withGlobalTauri, true);
+assert(
+  config.app.windows.every((window) => window.devtools !== true),
+  "production Tauri window configuration enables Web Inspector",
+);
 
 const capability = JSON.parse(
   await readFile(path.join(root, "src-tauri/capabilities/default.json"), "utf8"),
@@ -51,12 +55,15 @@ const binaryName = process.platform === "win32" ? "mail-client.exe" : "mail-clie
 const binary = await readFile(path.join(root, "target/release", binaryName));
 for (const marker of [
   "TAURI_WEBDRIVER_PORT",
+  "MAIL_CLIENT_REQUIRE_SECRET_STORE",
   "tauri-plugin-wdio-webdriver",
   "wdioTauri",
   "security-test-",
   "com.example.mailclient.security-test",
+  "synthetic@example.invalid",
+  "SYNTHETIC-PASSWORD",
 ]) {
-  assert(!binary.includes(marker), `production binary contains test-only marker: ${marker}`);
+  assert(!binary.includes(marker), `production binary contains development/test marker: ${marker}`);
 }
 
-console.log("Production build excludes WebDriver plugins, test-only capability grants/markers, and global Tauri API.");
+console.log("Production build excludes WebDriver/Web Inspector, test-only capability grants/credential fixtures, and global Tauri API.");

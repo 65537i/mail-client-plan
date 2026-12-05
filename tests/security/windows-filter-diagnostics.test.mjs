@@ -1970,6 +1970,23 @@ test("AC-05: bounded output retains the latest allowlisted failure stage", () =>
   );
 });
 
+test("AC-05: bounded output retains reload restoration gate results", () => {
+  const foreground = "PROC_MON_FILTER_RELOAD_MAIN_FOREGROUND=gate:passed\n";
+  const dialog = "PROC_MON_FILTER_RELOAD_DIALOG_CLOSED=gate:failed\n";
+  const captured = appendBoundedWindowsFilterOutput(
+    "x".repeat(9000),
+    `\n${foreground}${dialog}${"y".repeat(9000)}`,
+  );
+  assert.ok(captured.includes(foreground.trim()));
+  assert.ok(captured.includes(dialog.trim()));
+  assert.ok(
+    describeWindowsFilterDiagnostics(captured).includes(
+      "; reload-main-foreground-gate=passed; reload-dialog-closed-gate=failed",
+    ),
+  );
+  assert.equal(captured.length, windowsFilterOutputLimit);
+});
+
 test("AC-05: retained mandatory evidence does not preserve unsafe values or upgrade failed gates", () => {
   const captured = appendBoundedWindowsFilterOutput(
     `${"x".repeat(4000)}\nPROC_MON_FILTER_CONFIG_PATHS=canary:C:\\private;control:1\n`

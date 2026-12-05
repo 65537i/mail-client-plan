@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { fork, spawn } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,9 +16,30 @@ import {
   reloadedFilterNativeEvidencePattern,
   windowsFilterOutputLimit,
 } from "./windows-filter-diagnostics.mjs";
+import { assertElevatedAdministratorProbe } from "./windows-audit-preflight.mjs";
 
 assert.equal(process.platform, "win32", "file-access tracing requires Windows");
 assert(process.env.MAIL_CLIENT_PROCMON_PATH, "MAIL_CLIENT_PROCMON_PATH is required");
+
+const administratorProbe = spawnSync(
+  "powershell.exe",
+  [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent(); " +
+      "$principal = [System.Security.Principal.WindowsPrincipal]::new($identity); " +
+      "if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) " +
+      "{ [Console]::Write('elevated') } else { [Console]::Write('not-elevated') }",
+  ],
+  {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 10_000,
+    windowsHide: true,
+  },
+);
+assertElevatedAdministratorProbe(administratorProbe);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const procmonPath = path.resolve(process.env.MAIL_CLIENT_PROCMON_PATH);
@@ -411,7 +432,9 @@ async function captureScenario(scenario) {
     assert.equal(capture.exitCode, null, "Process Monitor capture exited during startup");
     await access(backingFile);
     console.log(`Windows audit ${scenario}: Procmon readiness confirmed UTC=${new Date().toISOString()}`);
+    console.log(`Windows audit ${scenario}: checkpoint=capture-ready; UTC=${new Date().toISOString()}`);
 
+    console.log(`Windows audit ${scenario}: checkpoint=inspection-start; UTC=${new Date().toISOString()}`);
     const captureInspection = spawn(
       "powershell.exe",
       [
@@ -566,9 +589,12 @@ async function captureScenario(scenario) {
       console.log(`Windows audit ${scenario}: ${evidence[0][0].trim()}`);
     }
     assert.equal(capture.exitCode, null, "Process Monitor capture exited during inspection");
+    console.log(`Windows audit ${scenario}: checkpoint=inspection-complete; UTC=${new Date().toISOString()}`);
 
     await verifyLiveCaptureFilter("before-controls");
+    console.log(`Windows audit ${scenario}: checkpoint=filter-verified; UTC=${new Date().toISOString()}`);
 
+    console.log(`Windows audit ${scenario}: checkpoint=positive-control-start; UTC=${new Date().toISOString()}`);
     await runNodePositiveControl("exact-path audit");
     await readCaptureListCount("after-positive-control", true);
     const alternateControl = spawn(

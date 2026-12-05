@@ -71,7 +71,13 @@ if ($LASTEXITCODE -ne 0) { throw 'ARM64 security-test build failed' }
 pnpm exec wdio run .\wdio.security.conf.mjs
 ```
 
-実Procmon監査は管理者権限と操作可能なデスクトップが必要。Microsoft署名を検証した`Procmon64a.exe`を`MAIL_CLIENT_PROCMON_PATH`へ設定して`pnpm run test:security:file-access:windows`を実行する。他のProcmon captureが動作中なら実行しない。実WebView試験単体の成功や合成foreground拒否fixtureの成功を、Procmon file-access auditの成功へ読み替えない。`security-test`バイナリは配布用ではなく、通常本番buildでは引き続きテストplugin除外を検証する。
+実Procmon監査は管理者権限と操作可能なデスクトップが必要。Microsoft署名を検証した`Procmon64a.exe`を`MAIL_CLIENT_PROCMON_PATH`へ設定して`pnpm run test:security:file-access:windows`を実行する。監査scriptは現在のWindows tokenが昇格済みAdministratorかを確認し、検証失敗・非昇格時は一時canary/configやProcmon captureを開始する前に停止する。他のProcmon captureが動作中なら実行しない。実WebView試験単体の成功や合成foreground拒否fixtureの成功を、Procmon file-access auditの成功へ読み替えない。`security-test`バイナリは配布用ではなく、通常本番buildでは引き続きテストplugin除外を検証する。
+
+2026-12-03、native Windows ARM64の昇格desktopでMicrosoft署名が有効な`Procmon64a.exe`を使い、baseline captureを完了した（約50秒、PML 2,139,637 bytes、Node positive-control ReadFile 2件、canary 0件）。attack側は保存済みfilter reload後のProcmon main-window復帰検査でfail closedし、攻撃fixture captureには到達しなかった。audit processとtemporary directoryは終了後に不在を確認。baseline-only結果をAC-05成功とは扱わず、UI restore問題の解消後に完全なbaseline / attack runを要する。
+
+2026-12-03 follow-upでは同じARM64 desktopでbaseline / attack captureとWDIOまで到達した。baselineはpositive-control ReadFile 1 / canary 0、attackはpositive-control ReadFile 2 / exact-canary `System / IRP_MJ_CLOSE / SUCCESS` 1件で失敗した。このeventはcapture開始約0.96秒後、Node control readsとWDIO開始前に記録され、hostile fixture起因とは確認できないが、System eventを除外せずAC-05未達を維持する。WDIO 2/2とcleanupは成功、終了後のProcmon process / audit temporary directoryは不在。前回のmain-window restore failureはこのrunでは再現しなかったが、原因確定とは扱わない。
+
+同日UTCの次回run（現地2026-12-04）では、同じARM64 desktopでbaseline / attack両captureが完了し、positive-control ReadFile各1件、canary event各0件だった。PMLは2,130,652 / 2,186,600 bytes、CSVは4,486 / 4,492 bytes。攻撃側WDIO 2/2、hostile fixture由来loopback request 0件で、監査scriptは成功。capture-start / inspection / filter / controlのUTC checkpointを追加したが、前回のSystem close eventが再現しなかったため発生元の特定には至っていない。過去の失敗結果は変更せず、今回の成功はlocal Windows ARM64 runの証拠に限定する。全対象環境、descendant coverage、最低OS実機の証拠は別途必要で、AC-05 / Phase 00は未完了。
 
 ## 選択肢
 
