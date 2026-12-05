@@ -265,6 +265,11 @@ bounded-onlyの通常依存treeには`encoding_rs`とそのMIT / Apache系補助
 
 ## 未達・採用gate
 
+### 上流版確認（2026-12-06 UTC）
+
+- crates.ioでasync-imapの最新公開版はpin済み0.12.0（yankなし、MSRV 1.88）。上流CHANGELOGに、FETCH完了statusの伝達、literal宣言長に基づく先行allocation、unsolicited queue満杯時の無通知破棄（0.3.1「Ignore unsolicited responses if the channel is full」）への対処は記載がない。version更新による解消は期待できず、採用保留を維持する。
+- 根拠はchangelogの記述のみで、配布source差分・runtime試験は未実施。unsolicited queue溢れの再現PoCは未着手の次候補。
+
 ### UID FLAGS取得のtagged失敗status
 
 - 既存のSTARTTLS IDLE / UID再照合fixtureへ、FLAGS取得時にサーバがtagged `NO`を返す経路を追加。`Session::uid_fetch`は`Ok(stream)`を返し、streamは空終端となって拒否statusを呼び出し側へ伝えない。直後のNOOPが成功するため、session同期自体は保たれるが、空結果とcommand拒否を区別できない。
