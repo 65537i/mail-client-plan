@@ -212,13 +212,42 @@ mod secret_store_rejection_tests {
     }
 }
 
-#[cfg(all(test, feature = "security-test", target_os = "linux"))]
+#[cfg(all(
+    test,
+    feature = "security-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 mod secret_store_unavailable_tests {
-    use std::{fs, process::Command};
+    use std::{
+        fs,
+        path::Path,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
 
     use super::{SecretStoreProbeResult, secret_store_probe};
 
     const CHILD_MARKER: &str = "MAIL_CLIENT_SECRET_STORE_UNAVAILABLE_CHILD";
+    const SYNTHETIC_SECRET: &str = "SYNTHETIC-SECRET-STORE-FAILURE";
+
+    fn contains_secret(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    contains_secret(&path)
+                } else {
+                    fs::read(&path).is_ok_and(|bytes| {
+                        bytes
+                            .windows(SYNTHETIC_SECRET.len())
+                            .any(|window| window == SYNTHETIC_SECRET.as_bytes())
+                    })
+                }
+            })
+    }
 
     #[test]
     fn unavailable_secret_service_fails_closed_without_home_writes() {
@@ -226,16 +255,16 @@ mod secret_store_unavailable_tests {
             let result = secret_store_probe(
                 "store".to_string(),
                 "isolated-test-run".to_string(),
-                Some("SYNTHETIC-SECRET-STORE-FAILURE".to_string()),
+                Some(SYNTHETIC_SECRET.to_string()),
             );
             match result {
                 SecretStoreProbeResult::Error(message) => assert!(
                     message.starts_with("secure store unavailable:")
                         || message.starts_with("secure store write failed:"),
-                    "unavailable Secret Service must report an explicit store error"
+                    "unavailable secret store must report an explicit store error"
                 ),
                 SecretStoreProbeResult::Success(_) => {
-                    panic!("store must not succeed without a Secret Service")
+                    panic!("store must not succeed without an isolated secret store")
                 }
             }
             return;
@@ -248,7 +277,8 @@ mod secret_store_unavailable_tests {
         fs::create_dir(&home).expect("create isolated test home");
         let bus_address = format!("unix:path={}", home.join("missing-session-bus").display());
 
-        let child = Command::new(std::env::current_exe().expect("resolve test executable"))
+        let mut command = Command::new(std::env::current_exe().expect("resolve test executable"));
+        command
             .args([
                 "--exact",
                 "secret_store_unavailable_tests::unavailable_secret_service_fails_closed_without_home_writes",
@@ -261,22 +291,46 @@ mod secret_store_unavailable_tests {
             .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
             .env_remove("DBUS_STARTER_ADDRESS")
             .env_remove("DBUS_STARTER_BUS_TYPE")
-            .output();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .expect("run isolated secret store test process");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll isolated test process") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
 
         let home_is_empty = fs::read_dir(&home).map(|mut entries| entries.next().is_none());
+        let secret_written = contains_secret(&home);
         let cleanup = fs::remove_dir_all(&home);
         cleanup.expect("remove isolated test home");
 
-        let child = child.expect("run isolated Secret Service test process");
+        let status = status.expect("isolated secret store test timed out");
         assert!(
-            child.status.success(),
-            "isolated Secret Service test failed with status {:?}",
-            child.status.code()
+            status.success(),
+            "isolated secret store test failed with status {:?}",
+            status.code()
         );
         assert!(
-            home_is_empty.expect("inspect isolated test home"),
-            "failed Secret Service access must not create files in the home directory"
+            !secret_written,
+            "failed secret store access must not write the secret to the home directory"
         );
+        if cfg!(target_os = "linux") {
+            assert!(
+                home_is_empty.expect("inspect isolated test home"),
+                "failed Secret Service access must not create files in the home directory"
+            );
+        }
     }
 }
 #[cfg(feature = "mime-poc")]
