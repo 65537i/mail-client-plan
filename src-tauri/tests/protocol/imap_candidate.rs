@@ -1657,3 +1657,66 @@ async fn ac08_uid_search_partial_response_before_eof_is_not_a_complete_result() 
         .expect("raw UID SEARCH server task")
         .expect("raw UID SEARCH transcript");
 }
+
+#[tokio::test]
+async fn candidate_limitation_unsolicited_queue_overflow_drops_notifications_silently() {
+    const SENT: u32 = 150;
+    let (stream, server_stream) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        let mut server = BufReader::new(server_stream);
+        server
+            .get_mut()
+            .write_all(b"* OK synthetic IMAP server ready\r\n")
+            .await?;
+        read_command(
+            &mut server,
+            "A0001 LOGIN \"synthetic@example.invalid\" \"SYNTHETIC-PASSWORD\"\r\n",
+        )
+        .await;
+        server
+            .get_mut()
+            .write_all(b"A0001 OK authenticated\r\n")
+            .await?;
+        read_command(&mut server, "A0002 NOOP\r\n").await;
+        let mut burst = String::new();
+        for exists in 1..=SENT {
+            burst.push_str(&format!("* {exists} EXISTS\r\n"));
+        }
+        burst.push_str("A0002 OK noop complete\r\n");
+        server.get_mut().write_all(burst.as_bytes()).await?;
+        let mut remaining = Vec::new();
+        server.read_to_end(&mut remaining).await?;
+        Ok::<(), std::io::Error>(())
+    });
+    let mut client = Client::new(stream);
+    client
+        .read_response()
+        .await
+        .expect("read greeting")
+        .expect("server greeting is present");
+    let mut session = client
+        .login("synthetic@example.invalid", "SYNTHETIC-PASSWORD")
+        .await
+        .map_err(|(error, _client)| error)
+        .expect("authenticate for unsolicited overflow test");
+
+    // The command succeeds although the notification queue (capacity 100) overflows.
+    session.noop().await.expect("NOOP completes without error");
+
+    let mut received = Vec::new();
+    while let Ok(notification) = session.unsolicited_responses.try_recv() {
+        received.push(notification);
+    }
+    assert_eq!(received.len(), 100, "queue keeps only its fixed capacity");
+    assert_eq!(received.last(), Some(&UnsolicitedResponse::Exists(100)));
+    assert!(
+        !received.contains(&UnsolicitedResponse::Exists(SENT)),
+        "the newest mailbox size was dropped without any error"
+    );
+
+    drop(session);
+    server
+        .await
+        .expect("overflow server task")
+        .expect("overflow server transcript");
+}

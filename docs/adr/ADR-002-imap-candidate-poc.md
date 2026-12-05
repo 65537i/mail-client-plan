@@ -268,7 +268,8 @@ bounded-onlyの通常依存treeには`encoding_rs`とそのMIT / Apache系補助
 ### 上流版確認（2026-12-06 UTC）
 
 - crates.ioでasync-imapの最新公開版はpin済み0.12.0（yankなし、MSRV 1.88）。上流CHANGELOGに、FETCH完了statusの伝達、literal宣言長に基づく先行allocation、unsolicited queue満杯時の無通知破棄（0.3.1「Ignore unsolicited responses if the channel is full」）への対処は記載がない。version更新による解消は期待できず、採用保留を維持する。
-- 根拠はchangelogの記述のみで、配布source差分・runtime試験は未実施。unsolicited queue溢れの再現PoCは未着手の次候補。
+- changelogの根拠に加え、unsolicited queue溢れをtestで再現した。配布sourceはchannelを`bounded(100)`で作り、`handle_unilateral`が`try_send(..).ok()`で満杯時の送信失敗を捨てる。`candidate_limitation_unsolicited_queue_overflow_drops_notifications_silently`は、NOOP中に`* 1..150 EXISTS`を受けるとNOOPが成功したままqueueが100件で止まり、最後がEXISTS(100)、EXISTS(150)が失われることをassertする。overflowを検知するerror・counterはない。
+- 検証: WSL1 Ubuntu 24.04 ARM64で`imap_candidate` 13/13、`imap-poc` Clippy `-D warnings`、fmt成功。欠陥再現であり採用gateの合格ではない。通知を状態の正とせず、再接続・NOOP後にUID SEARCH / UIDVALIDITY再照合で収束させる製品設計が必要。3OS CI・実サーバは未実行。採用保留を維持。
 
 ### UID FLAGS取得のtagged失敗status
 
