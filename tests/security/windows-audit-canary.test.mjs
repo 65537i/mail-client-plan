@@ -16,8 +16,7 @@ test("AC-05: native configuration save preserves modal identity, filename, focus
   assert.match(configuration, /SaveNativeConfiguration[\s\S]*GetForegroundWindow\(\) != dialog[\s\S]*controls.FileName != expectedEdit[\s\S]*FocusNativeSaveControl\(expectedEdit[\s\S]*SetNativeEditTextExact[\s\S]*FocusNativeSaveControl\(expectedSave[\s\S]*ReadNativeSaveControls[\s\S]*ReadNativeControlText[\s\S]*!= path[\s\S]*FocusWindow != expectedSave[\s\S]*ClickNativeButtonWithMouseExact/);
   assert.match(configuration, /if \(\$fileNameCount -eq 0 -and \$saveCount -eq 0\)[\s\S]*nativeWindows.Length -gt 256[\s\S]*ReadNativeSaveControls[\s\S]*Get-UniqueConfigSaveDialogMatch \$nativeMatches/);
   assert.match(configuration, /saveControls.ContainsKey\("Native"\)[\s\S]*SaveNativeConfiguration[\s\S]*else \{[\s\S]*ValuePattern[\s\S]*Wait-FilterConfigFile \$ConfigPath[\s\S]*Get-ConfigFilterPathEvidence \$ConfigPath \$CanaryPath \$ControlPath/);
-  assert.match(driver, /if \(\/\^PROC_MON_FILTER_RELOADED_UI=\/m.test\(filterSetupOutput\)\)[\s\S]*reloadedFilterUiEvidencePattern[\s\S]*else \{[\s\S]*nativeEvidence.length, 1[\s\S]*reloadedFilterNativeEvidencePattern[\s\S]*reloaded-drop-filtered-events=on/);
-  assert.match(driver, /const nativeEvidence = \[\.\.\.new Set\(describeWindowsFilterDiagnostics\(filterSetupOutput\)[\s\S]*filter-native-rules=phase:reloaded;/);
+  assert.doesNotMatch(driver, /configure-windows-procmon-filter/);
 });
 
 test("AC-05: MSAA popup fallback preserves UIA priority and strict action/readback gates", async () => {
@@ -284,7 +283,8 @@ test("AC-05: live filter verification attaches to the capture PID and preserves 
   assert.match(configuration, /if \(-not \$PSBoundParameters.ContainsKey\("CaptureProcessId"\)\) \{\s*Set-Stage "wait-for-input-idle"/);
   assert.match(configuration, /if \(-not \$PSBoundParameters.ContainsKey\("CaptureProcessId"\) -and -not \$process.HasExited\)/);
   assert.match(configuration, /reloaded-filter-rules-verified"[\s\S]*PROC_MON_FILTER_LIVE_VERIFIED=rules:exact-two;drop:on/);
-  assert.match(driver, /async function verifyLiveCaptureFilter\(label\)[\s\S]*"-CaptureProcessId", String\(capture\.pid\)[\s\S]*liveFilterExit, 30_000[\s\S]*PROC_MON_FILTER_LIVE_VERIFIED=rules:exact-two;drop:on/);
+  assert.match(driver, /async function verifyLiveCaptureFilter\(label\)[\s\S]*describeExactPathConfig\(await readFile\(filterConfig\)[\s\S]*exact: 2, drop: true[\s\S]*capture\.exitCode, null/);
+  assert.match(driver, /await writeFile\(filterConfig, buildProcmonExactPathConfig\(\[canaryPath, positiveControlPath\]\)\)/);
   assert.match(driver, /await verifyLiveCaptureFilter\("before-controls"\)[\s\S]*await runNodePositiveControl\("exact-path audit"\)/);
   assert.match(driver, /await readCaptureListCount\("after-controls", true\)[\s\S]*command\.send\("start"\)/);
   assert.match(driver, /await runNodePositiveControl\("exact-path audit"\)[\s\S]*await readCaptureListCount\("after-positive-control", true\)[\s\S]*const excludedControl = spawn/);
