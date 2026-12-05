@@ -1720,3 +1720,77 @@ async fn candidate_limitation_unsolicited_queue_overflow_drops_notifications_sil
         .expect("overflow server task")
         .expect("overflow server transcript");
 }
+
+#[tokio::test]
+async fn candidate_sessions_keep_same_uid_notifications_separate_but_carry_no_account_identity() {
+    async fn run(exists: u32) -> (UnsolicitedResponse, Vec<u32>) {
+        let (stream, server_stream) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(server_stream);
+            server
+                .get_mut()
+                .write_all(b"* OK synthetic IMAP server ready\r\n")
+                .await?;
+            read_command(
+                &mut server,
+                "A0001 LOGIN \"synthetic@example.invalid\" \"SYNTHETIC-PASSWORD\"\r\n",
+            )
+            .await;
+            server
+                .get_mut()
+                .write_all(b"A0001 OK authenticated\r\n")
+                .await?;
+            read_command(&mut server, "A0002 SELECT \"INBOX\"\r\n").await;
+            server
+                .get_mut()
+                .write_all(
+                    b"* 1 EXISTS\r\n* OK [UIDVALIDITY 4242] same\r\nA0002 OK [READ-WRITE] selected\r\n",
+                )
+                .await?;
+            read_command(&mut server, "A0003 NOOP\r\n").await;
+            server
+                .get_mut()
+                .write_all(format!("* {exists} EXISTS\r\nA0003 OK done\r\n").as_bytes())
+                .await?;
+            read_command(&mut server, "A0004 UID SEARCH ALL\r\n").await;
+            server
+                .get_mut()
+                .write_all(b"* SEARCH 8\r\nA0004 OK done\r\n")
+                .await?;
+            let mut rest = Vec::new();
+            server.read_to_end(&mut rest).await?;
+            Ok::<(), std::io::Error>(())
+        });
+        let mut client = Client::new(stream);
+        client
+            .read_response()
+            .await
+            .expect("greeting")
+            .expect("present");
+        let mut session = client
+            .login("synthetic@example.invalid", "SYNTHETIC-PASSWORD")
+            .await
+            .map_err(|(error, _client)| error)
+            .expect("authenticate");
+        session.select("INBOX").await.expect("select");
+        while session.unsolicited_responses.try_recv().is_ok() {}
+        session.noop().await.expect("noop");
+        let notification = session
+            .unsolicited_responses
+            .try_recv()
+            .expect("notification");
+        assert!(session.unsolicited_responses.try_recv().is_err());
+        let uids = session.uid_search("ALL").await.expect("search");
+        drop(session);
+        server.await.expect("server task").expect("transcript");
+        (notification, uids.into_iter().collect())
+    }
+
+    let (first, first_uids) = run(10).await;
+    let (second, second_uids) = run(20).await;
+    assert_eq!(first, UnsolicitedResponse::Exists(10));
+    assert_eq!(second, UnsolicitedResponse::Exists(20));
+    // Identical UID numbers and UIDVALIDITY on different accounts are indistinguishable
+    // from candidate output, so the product adapter must attach account / folder / epoch.
+    assert_eq!(first_uids, second_uids);
+}

@@ -4,6 +4,8 @@
 
 ## 現在の範囲
 
+- 2026-12-06 UTC / ADR-002 async-imap account scope限定確認（test追加のみ、製品code・依存変更なし）: 新test `candidate_sessions_keep_same_uid_notifications_separate_but_carry_no_account_identity`で、同一UID 8・UIDVALIDITY 4242・同folderの2 session（合成server）がそれぞれ自分のunsolicited queueへEXISTS 10 / 20だけを受け取り混在しないことを確認。一方、候補の出力（UID集合・通知）にaccount / folder / UIDVALIDITY identityは含まれず、2 accountの結果は区別不能なため、製品adapterがaccount + folder + UIDVALIDITY + UIDを付与する必要がある。WSL1 Ubuntu 24.04 ARM64で`imap_candidate` 14/14、Clippy `-D warnings`、fmt成功。製品のaccount-scoped ID実装ではなく、3OS CI・実serverは未実行。採用保留を維持。
+
 - 2026-12-06 UTC / ADR-002 async-imap unsolicited queue溢れの欠陥再現（test追加のみ、依存・製品code変更なし）: 配布source（client.rs `bounded(100)`、parse.rs `handle_unilateral`の`try_send(..).ok()`）を確認し、新test `candidate_limitation_unsolicited_queue_overflow_drops_notifications_silently`で、NOOP中に`* 1..150 EXISTS`を受信するとNOOPは成功のままqueueには100件だけ残り、最後はEXISTS(100)で最新のEXISTS(150)が無通知で失われることを再現（合成in-memory server）。WSL1 Ubuntu 24.04 ARM64で`imap_candidate` 13/13、`imap-poc` Clippy `-D warnings`、`cargo fmt --check`成功（ローカルWindows ARM64は`clang`不在でbuild不可）。これは欠陥の再現であり採用gateの合格ではない。製品側は通知を信頼せず、再接続・NOOP後にUID SEARCH / UIDVALIDITY再照合で収束させる設計が必要。3OS CI・実サーバは未実行。採用保留を維持。
 - 2026-12-06 UTC / ADR-002 async-imap上流確認（文書調査のみ、code・依存変更なし）: crates.ioの公開版はpin済み`0.12.0`（2026-09-30）が最新でyankなし。上流CHANGELOGの0.12.0 / 0.11.xはimap-proto 0.17.0更新、LOGIN NO処理、capabilities取得、IDLE timeout等で、`uid_fetch`のtagged NO / BAD / EOF完了statusの伝達、literal宣言長に基づく事前allocation（上限固定512 MiB）、unsolicited queue満杯時の無通知破棄（0.3.1由来の記載）に関する修正は見当たらない。よってversion更新でblockerは解消せず、採用保留を維持。未実施: 配布source差分の確認、unsolicited queue溢れのPoC、上流issue提起。changelogの記述に基づく評価でありruntime検証ではない。
 
