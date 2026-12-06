@@ -51,7 +51,7 @@ pub const SHORT_SEARCH_RESULTS_SQL: &str = "
     LIMIT ?4
 ";
 
-const SCHEMA_SQL: &str = "PRAGMA foreign_keys = ON;
+pub const SCHEMA_SQL: &str = "PRAGMA foreign_keys = ON;
     CREATE TABLE message_meta (
         id INTEGER PRIMARY KEY,
         account_id TEXT NOT NULL,
