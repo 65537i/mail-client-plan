@@ -201,7 +201,15 @@ fn search_short(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{db, search::MessageMetadata};
+    use crate::db;
+
+    // Account ids are UUID-length in the schema; tests keep short aliases.
+    fn acct(name: &str) -> String {
+        match name {
+            "a" | "b" => name.repeat(36),
+            other => other.to_owned(),
+        }
+    }
 
     fn connection() -> Connection {
         let connection = Connection::open_in_memory().expect("open");
@@ -211,24 +219,50 @@ mod tests {
     }
 
     fn add(connection: &Connection, account: &str, folder: &str, subject: &str) -> i64 {
-        search::index_message(
-            connection,
-            account,
-            subject,
-            "",
-            &MessageMetadata {
-                folder_id: folder,
-                sender: "a@example.test",
-                received_at: 10,
-            },
-            true,
-        )
-        .expect("index")
+        let account = acct(account);
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO accounts
+                 (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                 VALUES (?1, 'n', '{}', 'u', 'password', 'r', 'active')",
+                [&account],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO folders (id, account_id, server_name_raw, display_name)
+                 VALUES (?1, ?2, ?1, ?1)",
+                [folder, account.as_str()],
+            )
+            .expect("folder");
+        connection
+            .execute(
+                "INSERT INTO messages (account_id, folder_id, uidvalidity, uid, internal_date, envelope)
+                 VALUES (?1, ?2, 1,
+                   (SELECT coalesce(max(uid), 0) + 1 FROM messages WHERE folder_id = ?2),
+                   10, '{}')",
+                [account.as_str(), folder],
+            )
+            .expect("message");
+        let id = connection.last_insert_rowid();
+        assert!(
+            search::index_message_document(
+                connection,
+                &account,
+                id,
+                subject,
+                "a@example.test",
+                "",
+                true
+            )
+            .expect("index")
+        );
+        id
     }
 
     fn request(account: &str, query: &str) -> SearchRequest {
         SearchRequest {
-            account_id: account.to_owned(),
+            account_id: acct(account),
             query: query.to_owned(),
             folder_id: None,
             sender: None,
@@ -268,8 +302,8 @@ mod tests {
     #[test]
     fn results_never_cross_accounts_even_with_a_foreign_cursor() {
         let mut db = connection();
-        add(&db, "b", "inbox", "秘密の会議");
-        let foreign = add(&db, "b", "inbox", "秘密の会議");
+        add(&db, "b", "inbox-b", "秘密の会議");
+        let foreign = add(&db, "b", "inbox-b", "秘密の会議");
         let own = add(&db, "a", "inbox", "秘密の会議");
         let response = search_messages(&mut db, &request("a", "秘密の会議")).expect("search");
         assert_eq!(response.ids, vec![own.to_string()]);

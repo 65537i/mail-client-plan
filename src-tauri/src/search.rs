@@ -116,6 +116,75 @@ pub const SCHEMA_SQL: &str = "PRAGMA foreign_keys = ON;
         SELECT RAISE(ABORT, 'search document account_id is immutable');
     END;";
 
+// Migration v3: the search index is bound to the canonical `messages` table. `message_meta`
+// becomes a read-only view so the query SQL is shared with the PoC schema. The PoC tables are
+// rebuildable index data, but the guard aborts (and rolls back) rather than silently dropping rows.
+pub const PRODUCT_SCHEMA_SQL: &str = "
+    CREATE TABLE search_migration_guard (empty_check INTEGER NOT NULL CHECK (empty_check = 0));
+    INSERT INTO search_migration_guard SELECT count(*) FROM message_meta;
+    INSERT INTO search_migration_guard SELECT count(*) FROM message_search_documents;
+    DROP TABLE search_migration_guard;
+    DROP TABLE message_fts;
+    DROP TABLE message_search_documents;
+    DROP TABLE message_meta;
+    ALTER TABLE messages ADD COLUMN sender TEXT NOT NULL DEFAULT '';
+    CREATE VIEW message_meta AS
+        SELECT id, account_id, folder_id, sender, internal_date AS received_at FROM messages;
+    CREATE TABLE message_search_documents (
+        id INTEGER PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        body_indexed INTEGER NOT NULL CHECK (body_indexed IN (0, 1)),
+        normalization_version INTEGER NOT NULL DEFAULT 1
+            CHECK (normalization_version >= 0),
+        FOREIGN KEY (id, account_id)
+            REFERENCES messages (id, account_id) ON DELETE CASCADE
+    );
+    CREATE INDEX message_search_documents_reindex_scope
+        ON message_search_documents (account_id, normalization_version, id);
+    CREATE VIRTUAL TABLE message_fts USING fts5(
+        account_id UNINDEXED,
+        subject,
+        body,
+        content = 'message_search_documents',
+        content_rowid = 'id',
+        tokenize = 'trigram'
+    );
+    CREATE TRIGGER message_search_document_insert_fts
+        AFTER INSERT ON message_search_documents
+    BEGIN
+        INSERT INTO message_fts (rowid, account_id, subject, body)
+        VALUES (new.id, new.account_id, new.subject, new.body);
+    END;
+    CREATE TRIGGER message_search_document_delete_fts
+        AFTER DELETE ON message_search_documents
+    BEGIN
+        INSERT INTO message_fts (message_fts, rowid, account_id, subject, body)
+        VALUES ('delete', old.id, old.account_id, old.subject, old.body);
+    END;
+    CREATE TRIGGER message_search_document_update_fts
+        AFTER UPDATE OF account_id, subject, body, body_indexed ON message_search_documents
+    BEGIN
+        INSERT INTO message_fts (message_fts, rowid, account_id, subject, body)
+        VALUES ('delete', old.id, old.account_id, old.subject, old.body);
+        INSERT INTO message_fts (rowid, account_id, subject, body)
+        VALUES (new.id, new.account_id, new.subject, new.body);
+    END;
+    CREATE TRIGGER messages_account_immutable
+        BEFORE UPDATE OF account_id ON messages
+        WHEN new.account_id IS NOT old.account_id
+    BEGIN
+        SELECT RAISE(ABORT, 'message account_id is immutable');
+    END;
+    CREATE TRIGGER message_search_document_account_immutable
+        BEFORE UPDATE OF account_id ON message_search_documents
+        WHEN new.account_id IS NOT old.account_id
+    BEGIN
+        SELECT RAISE(ABORT, 'search document account_id is immutable');
+    END;
+";
+
 pub fn normalize(text: &str) -> String {
     text.nfkc()
         .collect::<String>()
@@ -437,6 +506,51 @@ pub fn index_message(
     )?;
     transaction.commit()?;
     Ok(id)
+}
+
+/// Product indexing for a message row that sync already created: stores the normalized sender
+/// and replaces the search document atomically. Returns false if the message does not belong
+/// to `account_id` (nothing is written).
+pub fn index_message_document(
+    connection: &Connection,
+    account_id: &str,
+    message_id: i64,
+    subject: &str,
+    sender: &str,
+    body: &str,
+    body_indexed: bool,
+) -> rusqlite::Result<bool> {
+    let transaction = connection.unchecked_transaction()?;
+    let updated = transaction.execute(
+        "UPDATE messages SET sender = ?1 WHERE id = ?2 AND account_id = ?3",
+        params![normalize_sender(sender), message_id, account_id],
+    )?;
+    if updated != 1 {
+        return Ok(false);
+    }
+    transaction.execute(
+        "DELETE FROM message_search_documents WHERE id = ?1 AND account_id = ?2",
+        params![message_id, account_id],
+    )?;
+    transaction.execute(
+        "INSERT INTO message_search_documents
+         (id, account_id, subject, body, body_indexed, normalization_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            message_id,
+            account_id,
+            normalize(subject),
+            if body_indexed {
+                normalize(body)
+            } else {
+                String::new()
+            },
+            body_indexed,
+            SEARCH_NORMALIZATION_VERSION
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(true)
 }
 
 // Normalization happens in Rust, so text updates go through this helper instead of an SQL

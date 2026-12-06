@@ -24,6 +24,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "accounts_folders_messages",
         sql: MAIL_SCHEMA_SQL,
     },
+    Migration {
+        version: 3,
+        name: "search_on_messages",
+        sql: search::PRODUCT_SCHEMA_SQL,
+    },
 ];
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
@@ -343,7 +348,7 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 2);
+        assert_eq!(schema_version(&connection).expect("version"), 3);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
         let stored: String = connection
@@ -455,23 +460,25 @@ mod tests {
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         assert_eq!(foreign_keys, 1);
         assert_eq!(synchronous, 2);
-        search::index_message(
-            &connection,
-            "account-a",
-            "件名テスト",
-            "本文",
-            &search::MessageMetadata {
-                folder_id: "inbox",
-                sender: "a@example.test",
-                received_at: 0,
-            },
-            true,
-        )
-        .expect("index through migrated schema");
+        add_account(&connection, ACCOUNT_A);
+        add_folder(&connection, "inbox", ACCOUNT_A, "INBOX");
+        add_message(&connection, ACCOUNT_A, "inbox", 1, 1).expect("message row");
+        assert!(
+            search::index_message_document(
+                &connection,
+                ACCOUNT_A,
+                1,
+                "件名テスト",
+                "a@example.test",
+                "本文",
+                true
+            )
+            .expect("index through migrated schema")
+        );
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 2);
+        assert_eq!(schema_version(&reopened).expect("version"), 3);
     }
 
     fn migrated() -> Connection {
@@ -524,7 +531,7 @@ mod tests {
         let path = directory.0.join("mail.db");
         let connection = Connection::open(&path).expect("open");
         migrate(&connection, &MIGRATIONS[..1], Some(&path)).expect("v1");
-        migrate(&connection, MIGRATIONS, Some(&path)).expect("v2");
+        migrate(&connection, &MIGRATIONS[..2], Some(&path)).expect("v2");
         assert_eq!(schema_version(&connection).expect("version"), 2);
         let backup = Connection::open(backup_path(&path, 1, 2)).expect("open backup");
         assert_eq!(schema_version(&backup).expect("backup version"), 1);
@@ -604,6 +611,100 @@ mod tests {
                 "{id}/{auth_kind}/{state}"
             );
         }
+    }
+
+    #[test]
+    fn v3_refuses_to_drop_existing_poc_search_rows_and_rolls_back() {
+        let connection = Connection::open_in_memory().expect("open");
+        configure_connection(&connection).expect("configure");
+        migrate(&connection, &MIGRATIONS[..2], None).expect("v2");
+        search::index_message(
+            &connection,
+            ACCOUNT_A,
+            "件名",
+            "本文",
+            &search::MessageMetadata {
+                folder_id: "inbox",
+                sender: "a@example.test",
+                received_at: 0,
+            },
+            true,
+        )
+        .expect("seed PoC row");
+        let error = migrate(&connection, MIGRATIONS, None).expect_err("must refuse");
+        assert!(matches!(error, DbError::Migration { version: 3, .. }));
+        assert_eq!(schema_version(&connection).expect("version"), 2);
+        let rows: i64 = connection
+            .query_row("SELECT count(*) FROM message_meta", [], |row| row.get(0))
+            .expect("PoC rows kept");
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn search_runs_on_messages_and_stays_consistent_through_deletes() {
+        let connection = migrated();
+        add_account(&connection, ACCOUNT_A);
+        add_account(&connection, ACCOUNT_B);
+        add_folder(&connection, "folder-a", ACCOUNT_A, "INBOX");
+        add_folder(&connection, "folder-b", ACCOUNT_B, "INBOX");
+        add_message(&connection, ACCOUNT_A, "folder-a", 1, 1).expect("a");
+        add_message(&connection, ACCOUNT_B, "folder-b", 1, 1).expect("b");
+        let id_of = |account: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT id FROM messages WHERE account_id = ?1",
+                    [account],
+                    |row| row.get(0),
+                )
+                .expect("id")
+        };
+        let (a, b) = (id_of(ACCOUNT_A), id_of(ACCOUNT_B));
+        let index = |account: &str, id: i64| {
+            search::index_message_document(
+                &connection,
+                account,
+                id,
+                "東京会議の件",
+                "Sender@Example.test",
+                "",
+                false,
+            )
+            .expect("index")
+        };
+        assert!(index(ACCOUNT_A, a));
+        assert!(index(ACCOUNT_B, b));
+        assert!(index(ACCOUNT_A, a), "re-indexing replaces the document");
+        assert!(
+            !index(ACCOUNT_A, b),
+            "a foreign message must not be indexed"
+        );
+        let found = |account: &str| {
+            search::search_filtered(
+                &connection,
+                account,
+                "東京会議",
+                &search::SearchFilter {
+                    sender: Some("sender@example.test"),
+                    ..Default::default()
+                },
+            )
+            .expect("search")
+        };
+        assert_eq!(found(ACCOUNT_A), vec![a]);
+        assert_eq!(found(ACCOUNT_B), vec![b]);
+        search::check_search_index_integrity(&connection).expect("integrity after index");
+        connection
+            .execute("DELETE FROM accounts WHERE id = ?1", [ACCOUNT_A])
+            .expect("delete account");
+        assert!(found(ACCOUNT_A).is_empty());
+        assert_eq!(found(ACCOUNT_B), vec![b]);
+        search::check_search_index_integrity(&connection).expect("integrity after cascade");
+        assert!(
+            connection
+                .execute("UPDATE messages SET account_id = ?1", [ACCOUNT_A])
+                .is_err(),
+            "account_id is immutable"
+        );
     }
 
     #[test]
