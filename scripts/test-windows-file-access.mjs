@@ -39,6 +39,7 @@ const administratorProbe = spawnSync(
 assertElevatedAdministratorProbe(administratorProbe);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CANARY_SETTLE_MILLISECONDS = 10_000;
 const procmonPath = path.resolve(process.env.MAIL_CLIENT_PROCMON_PATH);
 
 async function captureScenario(scenario) {
@@ -243,6 +244,7 @@ async function captureScenario(scenario) {
     const canaryCreatedAt = new Date().toISOString();
     const canaryStats = await stat(canaryPath);
     assert.equal(canaryStats.size, canaryBytes, "Synthetic canary has an unexpected size");
+    const canaryClosedAt = performance.now();
     console.log(`Windows audit ${scenario}: canary flushed and closed UTC=${canaryCreatedAt}; bytes=${canaryStats.size}`);
     await writeFile(positiveControlPath, "Synthetic Process Monitor positive control.\n");
     await writeFile(excludedPath, "Synthetic Process Monitor filter negative control.\n");
@@ -282,6 +284,12 @@ async function captureScenario(scenario) {
     const prepared = await waitWithTimeout(ready, 60_000);
     assert(!prepared.timedOut && prepared.ready, "Windows audit WDIO preparation failed or timed out");
     console.log(`Windows audit ${scenario}: preparation milliseconds=${Math.round(performance.now() - preparedAt)}`);
+
+    // Windows ARM64 showed System cache / mapping events for the canary about 2 s after it was
+    // closed. Let those settle before capture starts; the filter and event rules stay unchanged.
+    const settleMilliseconds = Math.max(0, CANARY_SETTLE_MILLISECONDS - (performance.now() - canaryClosedAt));
+    await new Promise((resolve) => setTimeout(resolve, settleMilliseconds));
+    console.log(`Windows audit ${scenario}: canary-settle-wait milliseconds=${Math.round(settleMilliseconds)}`);
 
     captureStartedAt = performance.now();
     console.log(`Windows audit ${scenario}: capture requested UTC=${new Date().toISOString()}; local UTC offset minutes=${-new Date().getTimezoneOffset()}`);
