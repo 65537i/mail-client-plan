@@ -169,7 +169,7 @@ jobs:
 
       - name: Build security-test application
         if: needs.plan.outputs.mode != 'basic'
-        run: pnpm exec tauri build --no-bundle --ci --features security-test --config src-tauri/tauri.security-test.conf.json
+        run: pnpm exec tauri build --no-bundle --ci --features security-test,search-ipc --config src-tauri/tauri.security-test.conf.json
 
       - name: Test TLS and Secret Service boundaries
         if: needs.plan.outputs.mode == 'full'

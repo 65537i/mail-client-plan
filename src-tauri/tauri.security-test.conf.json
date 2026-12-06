@@ -6,7 +6,7 @@
   "app": {
     "withGlobalTauri": true,
     "security": {
-      "capabilities": ["default", "security-test"]
+      "capabilities": ["default", "security-test", "search-ipc"]
     }
   }
 }

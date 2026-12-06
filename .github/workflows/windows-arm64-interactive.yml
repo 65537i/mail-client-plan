@@ -103,7 +103,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build security-test application
-        run: pnpm exec tauri build --no-bundle --ci --features security-test --config src-tauri/tauri.security-test.conf.json
+        run: pnpm exec tauri build --no-bundle --ci --features security-test,search-ipc --config src-tauri/tauri.security-test.conf.json
 
       - name: Test Windows audit setup and worker coordination
         run: node --test tests/security/windows-audit-canary.test.mjs tests/security/windows-audit-wdio.test.mjs tests/security/windows-filter-diagnostics.test.mjs tests/security/windows-file-trace.test.mjs
