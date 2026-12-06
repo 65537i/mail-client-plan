@@ -27,7 +27,7 @@ security-test = [
   "dep:keyring",
   "dep:serde",
 ]
-search = ["dep:rusqlite", "dep:unicode-normalization"]
+search = ["dep:rusqlite", "dep:unicode-normalization", "dep:serde"]
 search-poc = ["search"]
 imap-poc = [
   "dep:async-imap",

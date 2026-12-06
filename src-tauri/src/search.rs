@@ -270,6 +270,17 @@ pub fn compile_search_query(
     query: &str,
     filter: &SearchFilter<'_>,
 ) -> Result<(String, Vec<Value>), &'static str> {
+    compile_search_page_query(account_id, query, filter, None, None)
+}
+
+/// Same scoped query with an optional keyset cursor (`rowid > after_id`) and row limit.
+pub fn compile_search_page_query(
+    account_id: &str,
+    query: &str,
+    filter: &SearchFilter<'_>,
+    after_id: Option<i64>,
+    limit: Option<i64>,
+) -> Result<(String, Vec<Value>), &'static str> {
     let match_query = prepare_match_query(query)?;
     let mut sql = String::from(SEARCH_SQL_BASE);
     let mut values = vec![Value::Text(match_query), Value::Text(account_id.to_owned())];
@@ -290,7 +301,15 @@ pub fn compile_search_query(
         sql.push_str(" AND message_meta.received_at < ?");
         values.push(Value::Integer(received_before));
     }
+    if let Some(after_id) = after_id {
+        sql.push_str(" AND message_fts.rowid > ?");
+        values.push(Value::Integer(after_id));
+    }
     sql.push_str(" ORDER BY message_fts.rowid");
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        values.push(Value::Integer(limit));
+    }
 
     Ok((sql, values))
 }
@@ -301,8 +320,19 @@ pub fn search_filtered(
     query: &str,
     filter: &SearchFilter<'_>,
 ) -> Result<Vec<i64>, SearchError> {
-    let (sql, values) =
-        compile_search_query(account_id, query, filter).map_err(SearchError::InvalidQuery)?;
+    search_page(connection, account_id, query, filter, None, None)
+}
+
+pub fn search_page(
+    connection: &Connection,
+    account_id: &str,
+    query: &str,
+    filter: &SearchFilter<'_>,
+    after_id: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Vec<i64>, SearchError> {
+    let (sql, values) = compile_search_page_query(account_id, query, filter, after_id, limit)
+        .map_err(SearchError::InvalidQuery)?;
     let mut statement = connection.prepare(&sql)?;
     let ids = statement
         .query_map(params_from_iter(values.iter()), |row| row.get(0))?

@@ -371,6 +371,8 @@ mod secret_store_unavailable_tests {
 pub mod db;
 #[cfg(feature = "search")]
 pub mod search;
+#[cfg(feature = "search")]
+pub mod search_api;
 
 #[cfg(feature = "mime-poc")]
 pub mod mime_poc;
