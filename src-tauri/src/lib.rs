@@ -212,6 +212,40 @@ mod secret_store_rejection_tests {
     }
 }
 
+#[cfg(all(test, feature = "security-test", target_os = "windows"))]
+mod secret_store_windows_rejection_tests {
+    use super::{SecretStoreProbeResult, secret_store_probe};
+
+    // Windows Credential Manager cannot be locked or denied on demand, so this covers the
+    // real backend rejecting a blob above its size limit and leaving nothing readable.
+    #[test]
+    fn oversized_secret_is_rejected_by_real_store_and_not_persisted() {
+        let run_id = format!("windows-oversize-{}", std::process::id());
+        let oversized = "A".repeat(4000);
+
+        match secret_store_probe("store".to_string(), run_id.clone(), Some(oversized)) {
+            SecretStoreProbeResult::Error(message) => {
+                assert!(
+                    message.starts_with("secure store write failed:"),
+                    "{message}"
+                );
+                assert!(!message.contains("AAAA"), "error must not echo the secret");
+            }
+            SecretStoreProbeResult::Success(_) => panic!("oversized secret must not be stored"),
+        }
+        match secret_store_probe("read".to_string(), run_id.clone(), None) {
+            SecretStoreProbeResult::Error(message) => {
+                assert!(
+                    message.starts_with("secure store read failed:"),
+                    "{message}"
+                );
+            }
+            SecretStoreProbeResult::Success(_) => panic!("rejected secret must not be readable"),
+        }
+        let _ = secret_store_probe("delete".to_string(), run_id, None);
+    }
+}
+
 #[cfg(all(
     test,
     feature = "security-test",
