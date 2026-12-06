@@ -13,11 +13,65 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "search_index",
-    sql: search::SCHEMA_SQL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "search_index",
+        sql: search::SCHEMA_SQL,
+    },
+    Migration {
+        version: 2,
+        name: "accounts_folders_messages",
+        sql: MAIL_SCHEMA_SQL,
+    },
+];
+
+// Account scope is enforced by composite foreign keys so a folder or message can never be
+// attached to another account's rows. IMAP references are account + folder + UIDVALIDITY + UID.
+// No secret material is stored: `secret_ref` is an opaque handle into the OS secret store.
+pub const MAIL_SCHEMA_SQL: &str = "
+    CREATE TABLE accounts (
+        id TEXT PRIMARY KEY CHECK (length(id) = 36),
+        display_name TEXT NOT NULL,
+        endpoints TEXT NOT NULL,
+        username TEXT NOT NULL,
+        auth_kind TEXT NOT NULL CHECK (auth_kind IN ('password', 'oauth2')),
+        secret_ref TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('active', 'reauth_required', 'disabled'))
+    ) STRICT;
+    CREATE TABLE folders (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        server_name_raw TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        delimiter TEXT,
+        special_use TEXT,
+        uidvalidity INTEGER CHECK (uidvalidity BETWEEN 1 AND 4294967295),
+        uidnext INTEGER CHECK (uidnext BETWEEN 1 AND 4294967296),
+        highest_modseq INTEGER CHECK (highest_modseq >= 0),
+        sync_epoch INTEGER NOT NULL DEFAULT 0 CHECK (sync_epoch >= 0),
+        UNIQUE (account_id, server_name_raw),
+        UNIQUE (id, account_id)
+    ) STRICT;
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        folder_id TEXT NOT NULL,
+        uidvalidity INTEGER NOT NULL CHECK (uidvalidity BETWEEN 1 AND 4294967295),
+        uid INTEGER NOT NULL CHECK (uid BETWEEN 1 AND 4294967295),
+        envelope TEXT NOT NULL,
+        internal_date INTEGER,
+        flags TEXT NOT NULL DEFAULT '[]',
+        modseq INTEGER CHECK (modseq >= 0),
+        body_state TEXT NOT NULL DEFAULT 'none'
+            CHECK (body_state IN ('none', 'partial', 'complete')),
+        UNIQUE (account_id, folder_id, uidvalidity, uid),
+        UNIQUE (id, account_id),
+        FOREIGN KEY (folder_id, account_id)
+            REFERENCES folders (id, account_id) ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX messages_folder_order ON messages (account_id, folder_id, internal_date, id);
+";
 
 const BUSY_TIMEOUT_MILLISECONDS: u64 = 5_000;
 
@@ -289,12 +343,15 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 1);
+        assert_eq!(schema_version(&connection).expect("version"), 2);
         assert!(table_exists(&connection, "message_fts"));
+        assert!(table_exists(&connection, "messages"));
         let stored: String = connection
-            .query_row("SELECT checksum FROM schema_migrations", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 1",
+                [],
+                |row| row.get(0),
+            )
             .expect("checksum row");
         assert_eq!(stored, checksum(search::SCHEMA_SQL));
     }
@@ -414,6 +471,163 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 1);
+        assert_eq!(schema_version(&reopened).expect("version"), 2);
+    }
+
+    fn migrated() -> Connection {
+        let connection = Connection::open_in_memory().expect("open");
+        configure_connection(&connection).expect("configure");
+        migrate(&connection, MIGRATIONS, None).expect("migrate");
+        connection
+    }
+
+    const ACCOUNT_A: &str = "00000000-0000-4000-8000-00000000000a";
+    const ACCOUNT_B: &str = "00000000-0000-4000-8000-00000000000b";
+
+    fn add_account(connection: &Connection, id: &str) {
+        connection
+            .execute(
+                "INSERT INTO accounts (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                 VALUES (?1, 'name', '{}', 'user', 'password', 'ref', 'active')",
+                [id],
+            )
+            .expect("insert account");
+    }
+
+    fn add_folder(connection: &Connection, id: &str, account: &str, name: &str) {
+        connection
+            .execute(
+                "INSERT INTO folders (id, account_id, server_name_raw, display_name)
+                 VALUES (?1, ?2, ?3, ?3)",
+                [id, account, name],
+            )
+            .expect("insert folder");
+    }
+
+    fn add_message(
+        connection: &Connection,
+        account: &str,
+        folder: &str,
+        uidvalidity: i64,
+        uid: i64,
+    ) -> rusqlite::Result<usize> {
+        connection.execute(
+            "INSERT INTO messages (account_id, folder_id, uidvalidity, uid, envelope)
+             VALUES (?1, ?2, ?3, ?4, '{}')",
+            params![account, folder, uidvalidity, uid],
+        )
+    }
+
+    #[test]
+    fn v2_upgrade_from_an_existing_v1_database_keeps_a_backup() {
+        let directory = TemporaryDirectory::new("v1-to-v2");
+        let path = directory.0.join("mail.db");
+        let connection = Connection::open(&path).expect("open");
+        migrate(&connection, &MIGRATIONS[..1], Some(&path)).expect("v1");
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v2");
+        assert_eq!(schema_version(&connection).expect("version"), 2);
+        let backup = Connection::open(backup_path(&path, 1, 2)).expect("open backup");
+        assert_eq!(schema_version(&backup).expect("backup version"), 1);
+        assert!(!table_exists(&backup, "messages"));
+    }
+
+    #[test]
+    fn messages_cannot_reference_another_accounts_folder() {
+        let connection = migrated();
+        add_account(&connection, ACCOUNT_A);
+        add_account(&connection, ACCOUNT_B);
+        add_folder(&connection, "folder-a", ACCOUNT_A, "INBOX");
+        assert_eq!(
+            add_message(&connection, ACCOUNT_A, "folder-a", 1, 1).expect("own folder"),
+            1
+        );
+        assert!(add_message(&connection, ACCOUNT_B, "folder-a", 1, 1).is_err());
+        assert!(add_message(&connection, ACCOUNT_A, "missing", 1, 1).is_err());
+    }
+
+    #[test]
+    fn imap_reference_is_unique_per_uidvalidity_and_uids_stay_in_u32_range() {
+        let connection = migrated();
+        add_account(&connection, ACCOUNT_A);
+        add_folder(&connection, "folder-a", ACCOUNT_A, "INBOX");
+        add_message(&connection, ACCOUNT_A, "folder-a", 7, 1).expect("first");
+        assert!(add_message(&connection, ACCOUNT_A, "folder-a", 7, 1).is_err());
+        add_message(&connection, ACCOUNT_A, "folder-a", 8, 1)
+            .expect("same UID under a new UIDVALIDITY is a different message");
+        for (uidvalidity, uid) in [(7, 0), (7, 4_294_967_296), (0, 5), (4_294_967_296, 5)] {
+            assert!(
+                add_message(&connection, ACCOUNT_A, "folder-a", uidvalidity, uid).is_err(),
+                "{uidvalidity}/{uid}"
+            );
+        }
+        add_message(&connection, ACCOUNT_A, "folder-a", 7, 4_294_967_295).expect("max u32 UID");
+    }
+
+    #[test]
+    fn folder_names_are_unique_per_account_and_account_values_are_constrained() {
+        let connection = migrated();
+        add_account(&connection, ACCOUNT_A);
+        add_account(&connection, ACCOUNT_B);
+        add_folder(&connection, "folder-a", ACCOUNT_A, "INBOX");
+        add_folder(&connection, "folder-b", ACCOUNT_B, "INBOX");
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO folders (id, account_id, server_name_raw, display_name)
+                     VALUES ('dup', ?1, 'INBOX', 'x')",
+                    [ACCOUNT_A],
+                )
+                .is_err()
+        );
+        for (id, auth_kind, state) in [
+            ("short", "password", "active"),
+            (ACCOUNT_A, "password", "active"),
+            (
+                "00000000-0000-4000-8000-00000000000c",
+                "plaintext",
+                "active",
+            ),
+            (
+                "00000000-0000-4000-8000-00000000000d",
+                "password",
+                "unknown",
+            ),
+        ] {
+            assert!(
+                connection
+                    .execute(
+                        "INSERT INTO accounts (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                         VALUES (?1, 'n', '{}', 'u', ?2, 'r', ?3)",
+                        [id, auth_kind, state],
+                    )
+                    .is_err(),
+                "{id}/{auth_kind}/{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_an_account_removes_only_its_folders_and_messages() {
+        let connection = migrated();
+        add_account(&connection, ACCOUNT_A);
+        add_account(&connection, ACCOUNT_B);
+        add_folder(&connection, "folder-a", ACCOUNT_A, "INBOX");
+        add_folder(&connection, "folder-b", ACCOUNT_B, "INBOX");
+        add_message(&connection, ACCOUNT_A, "folder-a", 1, 1).expect("a");
+        add_message(&connection, ACCOUNT_B, "folder-b", 1, 1).expect("b");
+        connection
+            .execute("DELETE FROM accounts WHERE id = ?1", [ACCOUNT_A])
+            .expect("delete account");
+        let count = |table: &str| -> i64 {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count")
+        };
+        assert_eq!(
+            (count("accounts"), count("folders"), count("messages")),
+            (1, 1, 1)
+        );
     }
 }

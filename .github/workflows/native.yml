@@ -179,6 +179,10 @@ jobs:
         if: needs.plan.outputs.mode == 'full'
         run: cargo test -p mail-client --features search-poc --test japanese_trigram_search --locked
 
+      - name: Test product database, search use case and command
+        if: needs.plan.outputs.mode == 'full'
+        run: cargo test -p mail-client --features search-ipc --lib --locked
+
       - name: Test async-imap candidate
         if: needs.plan.outputs.mode == 'full'
         run: cargo test -p mail-client --features imap-poc,mime-poc --test imap_candidate --locked
