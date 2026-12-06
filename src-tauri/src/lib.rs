@@ -2,8 +2,21 @@
 pub fn run() {
     let builder = tauri::Builder::default();
 
-    #[cfg(feature = "security-test")]
+    #[cfg(all(feature = "security-test", feature = "search-ipc"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        secret_store_probe,
+        search_command::search_messages
+    ]);
+    #[cfg(all(feature = "security-test", not(feature = "search-ipc")))]
     let builder = builder.invoke_handler(tauri::generate_handler![secret_store_probe]);
+    #[cfg(all(feature = "search-ipc", not(feature = "security-test")))]
+    let builder = builder.invoke_handler(tauri::generate_handler![search_command::search_messages]);
+
+    #[cfg(all(feature = "search-ipc", not(feature = "smoke-test")))]
+    let builder = builder.setup(|app| {
+        search_command::init(app)?;
+        Ok(())
+    });
 
     #[cfg(feature = "security-test")]
     let builder = builder
@@ -12,6 +25,8 @@ pub fn run() {
 
     #[cfg(feature = "smoke-test")]
     let builder = builder.setup(|app| {
+        #[cfg(feature = "search-ipc")]
+        search_command::init(app)?;
         let handle = app.handle().clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -373,6 +388,8 @@ pub mod db;
 pub mod search;
 #[cfg(feature = "search")]
 pub mod search_api;
+#[cfg(feature = "search-ipc")]
+pub mod search_command;
 
 #[cfg(feature = "mime-poc")]
 pub mod mime_poc;

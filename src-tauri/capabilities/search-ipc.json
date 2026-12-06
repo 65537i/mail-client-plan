@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "search-ipc",
+  "description": "Grants the main window the search_messages command (search-ipc feature builds only)",
+  "windows": ["main"],
+  "permissions": ["allow-search-messages"]
+}

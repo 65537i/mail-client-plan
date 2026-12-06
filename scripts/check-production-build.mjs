@@ -51,9 +51,17 @@ assert(
   "production capability grants a test-only app command",
 );
 
+assert(
+  capability.permissions.every(
+    (permission) => permission !== "allow-search-messages",
+  ),
+  "default capability grants search_messages before the feature is enabled",
+);
+
 const binaryName = process.platform === "win32" ? "mail-client.exe" : "mail-client";
 const binary = await readFile(path.join(root, "target/release", binaryName));
 for (const marker of [
+  "mail.db",
   "TAURI_WEBDRIVER_PORT",
   "MAIL_CLIENT_REQUIRE_SECRET_STORE",
   "tauri-plugin-wdio-webdriver",

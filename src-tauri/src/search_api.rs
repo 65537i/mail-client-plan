@@ -47,6 +47,7 @@ pub enum SearchApiError {
     ScopeTooBroad,
     /// Deliberately carries no database detail.
     Internal,
+    Forbidden,
 }
 
 fn invalid(field: &'static str) -> SearchApiError {

@@ -29,6 +29,7 @@ security-test = [
 ]
 search = ["dep:rusqlite", "dep:unicode-normalization", "dep:serde"]
 search-poc = ["search"]
+search-ipc = ["search"]
 imap-poc = [
   "dep:async-imap",
   "dep:imap-codec",
