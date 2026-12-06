@@ -367,6 +367,9 @@ mod secret_store_unavailable_tests {
         }
     }
 }
+#[cfg(feature = "search")]
+pub mod search;
+
 #[cfg(feature = "mime-poc")]
 pub mod mime_poc;
 
