@@ -84,7 +84,7 @@ UIDはメールボックス内でのみ有効。Message-IDは欠落・重複す�
 |---|---|
 | accounts | id UUID, display_name, endpoints, username, auth_kind, secret_ref, state。秘密そのものなし |
 | folders | id, account_id, server_name_raw, display_name, delimiter, special_use, uidvalidity, uidnext, highest_modseq, sync_epoch。UNIQUE(account_id, server_name_raw) |
-| messages | id, account_id, folder_id, uidvalidity, uid, envelope, internal_date, flags, modseq, body_state, blob_id。UNIQUE(account_id, folder_id, uidvalidity, uid) |
+| messages | id, account_id, folder_id, uidvalidity, uid, envelope, internal_date, flags, modseq, seen_override, flagged_override, body_state, blob_id。flag overrideはNULL=server state、0/1=local desired state。UNIQUE(account_id, folder_id, uidvalidity, uid) |
 | mime_parts | id, message_id, part_id, media_type, safe_display_name, cid, size, blob_id |
 | blobs | id random, relative_path, hash, byte_size, complete, ref_count。パスはRust生成 |
 | sync_checkpoints | folder_id, account_id, epoch, uidvalidity, committed_uid, scan_state。複合FKでfolder/accountを拘束し、batchと同一transactionでコミット済み範囲のみを記録 |
@@ -126,7 +126,7 @@ IMAP4rev1を基本互換とし、rev2 / UIDPLUS / MOVE / CONDSTORE / QRESYNC / I
 
 キャッシュ済み本文・添付だけを閲覧可能とし、未取得は「未ダウンロード」と表示する。「全件オフライン」は明示設定・容量確認・進捗付き別ジョブ。初期キャッシュ予算2GiB、本文は選択時、添付は明示取得。下書き・未送信メールは自動eviction対象にしない。
 
-Phase 04以降の変更は、ローカル表示更新とpending_operations追加を同一トランザクションにする。既読・スターはtoggleではなくdesired stateを記録し、同一対象のpending操作を集約する。実装済みの基礎はseen / flagged desired stateの永続化とpending status内の集約までで、UI・ローカルflags更新・サーバ反映は未実装。in_progress操作は書換えず、新しいdesired stateは後続pending操作として保持する。UIDVALIDITY変更時は該当参照を削除せずblocked_uidvalidityへ遷移させる。CONDSTORE利用時は条件付きSTORE、非対応では再取得して競合を検知できる範囲を説明する。
+Phase 04以降の変更は、ローカル表示更新とpending_operations追加を同一トランザクションにする。既読・スターはtoggleではなくdesired stateを記録し、同一対象のpending操作を集約する。実装済みの基礎はseen / flagged desired stateとnullable local overrideを同一transactionで永続化し、pending status内で集約するところまで。UI・サーバ反映・完了時のoverride解決は未実装。in_progress操作は書換えず、新しいdesired stateは後続pending操作として保持する。UIDVALIDITY変更時は該当参照を削除せずblocked_uidvalidityへ遷移させる。CONDSTORE利用時は条件付きSTORE、非対応では再取得して競合を検知できる範囲を説明する。
 
 移動はMOVE対応を優先。非対応はCOPY → UIDPLUS等で結果特定 → 元の削除へ進む。結果を特定できない場合は曖昧状態にして破壊的処理を止める。他アカウントへの移動は初版非対応。UIDPLUSなしで無関係な\Deletedまで消す一般EXPUNGEを自動発行しない。ゴミ箱移動と完全削除は別操作、完全削除はオンラインで対象を再確認する。
 

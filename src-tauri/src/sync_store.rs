@@ -168,8 +168,66 @@ pub fn queue_flag_operation(
         ],
         |row| row.get(0),
     )?;
+    let updated = match operation.kind {
+        FlagKind::Seen => transaction.execute(
+            "UPDATE messages SET seen_override = ?1
+             WHERE account_id = ?2 AND folder_id = ?3 AND uidvalidity = ?4 AND uid = ?5",
+            params![
+                operation.desired_state,
+                operation.account_id,
+                operation.folder_id,
+                operation.uidvalidity,
+                operation.uid
+            ],
+        )?,
+        FlagKind::Flagged => transaction.execute(
+            "UPDATE messages SET flagged_override = ?1
+             WHERE account_id = ?2 AND folder_id = ?3 AND uidvalidity = ?4 AND uid = ?5",
+            params![
+                operation.desired_state,
+                operation.account_id,
+                operation.folder_id,
+                operation.uidvalidity,
+                operation.uid
+            ],
+        )?,
+    };
+    if updated != 1 {
+        return Err(SyncError::StaleMessage);
+    }
     transaction.commit()?;
     Ok(id)
+}
+
+pub fn flag_override(
+    connection: &Connection,
+    account_id: &str,
+    folder_id: &str,
+    uidvalidity: u32,
+    uid: u32,
+    kind: FlagKind,
+) -> Result<Option<bool>, SyncError> {
+    let column = match kind {
+        FlagKind::Seen => "seen_override",
+        FlagKind::Flagged => "flagged_override",
+    };
+    let value: Option<i64> = connection
+        .query_row(
+            &format!(
+                "SELECT {column} FROM messages
+                 WHERE account_id = ?1 AND folder_id = ?2 AND uidvalidity = ?3 AND uid = ?4"
+            ),
+            params![account_id, folder_id, uidvalidity, uid],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(SyncError::StaleMessage)?;
+    match value {
+        None => Ok(None),
+        Some(0) => Ok(Some(false)),
+        Some(1) => Ok(Some(true)),
+        Some(_) => Err(SyncError::InvalidOperation),
+    }
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -730,6 +788,10 @@ mod tests {
             )
             .expect("coalesced operation");
         assert_eq!((count, desired.as_str(), base_modseq), (1, "0", 8));
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("override"),
+            Some(false)
+        );
 
         let mut other_kind = flag_operation(
             "77777777-7777-4777-8777-777777777777",
@@ -743,12 +805,84 @@ mod tests {
             queue_flag_operation(&mut db, &other_kind).expect("different flag"),
             other_kind.id
         );
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Flagged)
+                .expect("flagged override"),
+            Some(true)
+        );
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール更新", "[\"\\\\Seen\"]")],
+        )
+        .expect("metadata resync");
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen)
+                .expect("seen override survives sync"),
+            Some(false)
+        );
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Flagged)
+                .expect("flagged override survives sync"),
+            Some(true)
+        );
         let count: i64 = db
             .query_row("SELECT count(*) FROM pending_operations", [], |row| {
                 row.get(0)
             })
             .expect("operations");
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn flag_override_and_pending_operation_roll_back_together() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        db.execute_batch(
+            "CREATE TRIGGER reject_seen_override
+             BEFORE UPDATE OF seen_override ON messages
+             WHEN new.seen_override = 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'synthetic local override failure');
+             END;",
+        )
+        .expect("trigger");
+        assert!(
+            queue_flag_operation(
+                &mut db,
+                &flag_operation(
+                    "88888888-8888-4888-8888-888888888888",
+                    ACCOUNT,
+                    "inbox",
+                    5,
+                    1
+                )
+            )
+            .is_err()
+        );
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM pending_operations", [], |row| {
+                row.get(0)
+            })
+            .expect("no partial operation");
+        assert_eq!(count, 0);
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("unchanged"),
+            None
+        );
     }
 
     #[test]
