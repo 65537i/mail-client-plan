@@ -390,6 +390,8 @@ pub mod search;
 pub mod search_api;
 #[cfg(feature = "search-ipc")]
 pub mod search_command;
+#[cfg(feature = "search")]
+pub mod sync_store;
 
 #[cfg(feature = "mime-poc")]
 pub mod mime_poc;

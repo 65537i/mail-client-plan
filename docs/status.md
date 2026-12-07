@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 8: 同期結果の永続化境界 (sync_store)
+
+- `sync_store::apply_batch` が IMAP adapter からのメタデータを 1 トランザクションで `messages` に UPSERT(account + folder + UIDVALIDITY + UID)し、folder の uidvalidity / uidnext checkpoint と検索ドキュメント(本文未取得)を同時に確定する。失敗時は checkpoint も含め全 rollback。
+- UIDVALIDITY 変更時は当該 folder の旧メッセージ(検索ドキュメントは CASCADE)を破棄し `sync_epoch` を加算。古い epoch の batch は `StaleEpoch` で拒否、他 account の folder は `UnknownFolder`。再同期は取得済み本文索引を消さない。
+- 検証(ローカル Windows ARM64): lib 26 passed(新規 5: 検索可能化と冪等、本文保持、UIDVALIDITY reset と stale epoch、rollback、account 越境)、PoC 34 passed / 1 ignored、clippy -D warnings、fmt OK。CI 未実行。pending 操作の無効化は pending_operations 表が未実装のため未対応。
+
 ### Phase 07 slice 7: 検索を messages に統合 (migration v3)
 
 - v3 は `messages.sender` を追加し、v1 の PoC 検索テーブルを破棄して `message_meta` を messages 上の VIEW に置換、`message_search_documents`(FK (id, account_id) → messages, CASCADE)/FTS5 trigram/トリガを再作成する。PoC 行が残っている場合は guard テーブルの CHECK で失敗し rollback する(黙って破棄しない)。account_id は messages / documents ともに不変トリガで保護。

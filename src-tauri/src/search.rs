@@ -521,6 +521,31 @@ pub fn index_message_document(
     body_indexed: bool,
 ) -> rusqlite::Result<bool> {
     let transaction = connection.unchecked_transaction()?;
+    let written = write_message_document(
+        &transaction,
+        account_id,
+        message_id,
+        subject,
+        sender,
+        body,
+        body_indexed,
+    )?;
+    if written {
+        transaction.commit()?;
+    }
+    Ok(written)
+}
+
+/// Same as `index_message_document` but for callers that already hold a transaction.
+pub fn write_message_document(
+    transaction: &Connection,
+    account_id: &str,
+    message_id: i64,
+    subject: &str,
+    sender: &str,
+    body: &str,
+    body_indexed: bool,
+) -> rusqlite::Result<bool> {
     let updated = transaction.execute(
         "UPDATE messages SET sender = ?1 WHERE id = ?2 AND account_id = ?3",
         params![normalize_sender(sender), message_id, account_id],
@@ -549,7 +574,6 @@ pub fn index_message_document(
             SEARCH_NORMALIZATION_VERSION
         ],
     )?;
-    transaction.commit()?;
     Ok(true)
 }
 
