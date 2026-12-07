@@ -27,11 +27,39 @@ pub struct BatchOutcome {
     pub stored: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanState {
+    Initial,
+    InProgress,
+    Complete,
+}
+
+pub struct BatchContext<'a> {
+    pub account_id: &'a str,
+    pub folder_id: &'a str,
+    pub expected_epoch: i64,
+    pub uidvalidity: u32,
+    pub uidnext: u64,
+    pub committed_uid: u32,
+    pub scan_state: ScanState,
+}
+
+impl ScanState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::InProgress => "in_progress",
+            Self::Complete => "complete",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum SyncError {
     UnknownFolder,
     /// The batch was produced for an epoch that is no longer current.
     StaleEpoch,
+    InvalidCheckpoint,
     Sqlite(rusqlite::Error),
 }
 
@@ -43,13 +71,24 @@ impl From<rusqlite::Error> for SyncError {
 
 pub fn apply_batch(
     connection: &mut Connection,
-    account_id: &str,
-    folder_id: &str,
-    expected_epoch: i64,
-    uidvalidity: u32,
-    uidnext: u32,
+    context: &BatchContext<'_>,
     batch: &[SyncedMessage<'_>],
 ) -> Result<BatchOutcome, SyncError> {
+    let BatchContext {
+        account_id,
+        folder_id,
+        expected_epoch,
+        uidvalidity,
+        uidnext,
+        committed_uid: checkpoint_uid,
+        scan_state,
+    } = context;
+    if !(1..=4_294_967_296).contains(uidnext)
+        || u64::from(*checkpoint_uid) >= *uidnext
+        || batch.iter().any(|message| message.uid > *checkpoint_uid)
+    {
+        return Err(SyncError::InvalidCheckpoint);
+    }
     let transaction = connection.transaction()?;
     let folder: Option<(Option<i64>, i64)> = transaction
         .query_row(
@@ -59,10 +98,10 @@ pub fn apply_batch(
         )
         .optional()?;
     let (stored_validity, mut epoch) = folder.ok_or(SyncError::UnknownFolder)?;
-    if epoch != expected_epoch {
+    if epoch != *expected_epoch {
         return Err(SyncError::StaleEpoch);
     }
-    let reset = stored_validity.is_some_and(|value| value != i64::from(uidvalidity));
+    let reset = stored_validity.is_some_and(|value| value != i64::from(*uidvalidity));
     if reset {
         // Old UIDs must never be applied to the new mailbox generation.
         transaction.execute(
@@ -71,10 +110,32 @@ pub fn apply_batch(
         )?;
         epoch += 1;
     }
+    let previous_checkpoint: Option<(i64, i64, i64)> = transaction
+        .query_row(
+            "SELECT epoch, uidvalidity, committed_uid FROM sync_checkpoints
+             WHERE folder_id = ?1 AND account_id = ?2",
+            params![folder_id, account_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((checkpoint_epoch, checkpoint_validity, previous_uid)) = previous_checkpoint
+        && !reset
+        && checkpoint_epoch == epoch
+        && checkpoint_validity == i64::from(*uidvalidity)
+        && i64::from(*checkpoint_uid) < previous_uid
+    {
+        return Err(SyncError::InvalidCheckpoint);
+    }
     transaction.execute(
         "UPDATE folders SET uidvalidity = ?1, uidnext = ?2, sync_epoch = ?3
          WHERE id = ?4 AND account_id = ?5",
-        params![uidvalidity, uidnext, epoch, folder_id, account_id],
+        params![
+            uidvalidity,
+            i64::try_from(*uidnext).map_err(|_| SyncError::InvalidCheckpoint)?,
+            epoch,
+            folder_id,
+            account_id
+        ],
     )?;
     for message in batch {
         transaction.execute(
@@ -91,7 +152,11 @@ pub fn apply_batch(
                 message.uid,
                 message.internal_date,
                 message.flags,
-                message.modseq.map(|value| value as i64),
+                message
+                    .modseq
+                    .map(i64::try_from)
+                    .transpose()
+                    .map_err(|_| SyncError::InvalidCheckpoint)?,
                 message.envelope
             ],
         )?;
@@ -103,8 +168,8 @@ pub fn apply_batch(
         )?;
         // Re-synced metadata must not erase a body that was already indexed.
         let indexed: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_search_documents WHERE id = ?1)",
-            [id],
+            "SELECT EXISTS(SELECT 1 FROM message_search_documents WHERE id = ?1 AND account_id = ?2)",
+            params![id, account_id],
             |row| row.get(0),
         )?;
         if !indexed {
@@ -117,8 +182,33 @@ pub fn apply_batch(
                 "",
                 false,
             )?;
+        } else if !search::update_message_metadata(
+            &transaction,
+            account_id,
+            id,
+            message.subject,
+            message.sender,
+        )? {
+            return Err(SyncError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
         }
     }
+    transaction.execute(
+        "INSERT INTO sync_checkpoints
+         (folder_id, account_id, epoch, uidvalidity, committed_uid, scan_state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (folder_id) DO UPDATE SET
+             account_id = excluded.account_id, epoch = excluded.epoch,
+             uidvalidity = excluded.uidvalidity, committed_uid = excluded.committed_uid,
+             scan_state = excluded.scan_state",
+        params![
+            folder_id,
+            account_id,
+            epoch,
+            uidvalidity,
+            checkpoint_uid,
+            scan_state.as_str()
+        ],
+    )?;
     transaction.commit()?;
     Ok(BatchOutcome {
         epoch,
@@ -177,11 +267,39 @@ mod tests {
             .ids
     }
 
+    fn run(
+        connection: &mut Connection,
+        expected_epoch: i64,
+        uidvalidity: u32,
+        uidnext: u64,
+        committed_uid: u32,
+        scan_state: ScanState,
+        batch: &[SyncedMessage<'_>],
+    ) -> Result<BatchOutcome, SyncError> {
+        apply_batch(
+            connection,
+            &BatchContext {
+                account_id: ACCOUNT,
+                folder_id: "inbox",
+                expected_epoch,
+                uidvalidity,
+                uidnext,
+                committed_uid,
+                scan_state,
+            },
+            batch,
+        )
+    }
+
     #[test]
     fn synced_messages_become_searchable_and_resync_is_idempotent() {
         let mut db = store();
         let batch = [message(1, "東京会議", "[]"), message(2, "大阪出張", "[]")];
-        let outcome = apply_batch(&mut db, ACCOUNT, "inbox", 0, 5, 3, &batch).expect("batch");
+        let outcome = run(&mut db, 0, 5, 3, 2, ScanState::Complete, &batch).expect("batch");
+        assert!(matches!(
+            run(&mut db, 0, 5, 3, 1, ScanState::InProgress, &[]),
+            Err(SyncError::InvalidCheckpoint)
+        ));
         assert_eq!(
             outcome,
             BatchOutcome {
@@ -191,8 +309,8 @@ mod tests {
             }
         );
         assert_eq!(search(&mut db, "東京会議").len(), 1);
-        let again = [message(1, "東京会議", "[\"\\\\Seen\"]")];
-        apply_batch(&mut db, ACCOUNT, "inbox", 0, 5, 3, &again).expect("resync");
+        let again = [message(1, "東京会議・更新", "[\"\\\\Seen\"]")];
+        run(&mut db, 0, 5, 3, 2, ScanState::Complete, &again).expect("resync");
         let (count, flags): (i64, String) = db
             .query_row(
                 "SELECT count(*), max(flags) FROM messages WHERE uid = 1",
@@ -201,60 +319,99 @@ mod tests {
             )
             .expect("row");
         assert_eq!((count, flags.as_str()), (1, "[\"\\\\Seen\"]"));
-        assert_eq!(search(&mut db, "東京会議").len(), 1);
+        assert_eq!(search(&mut db, "東京会議・更新").len(), 1);
         search::check_search_index_integrity(&db).expect("integrity");
     }
 
     #[test]
     fn resync_keeps_an_already_indexed_body() {
         let mut db = store();
-        apply_batch(
+        run(
             &mut db,
-            ACCOUNT,
-            "inbox",
             0,
             5,
             2,
-            &[message(1, "件名", "[]")],
+            1,
+            ScanState::Complete,
+            &[message(1, "旧題テスト・件名", "[]")],
         )
         .expect("a");
         let id: i64 = db
             .query_row("SELECT id FROM messages", [], |row| row.get(0))
             .expect("id");
-        search::update_message_text(&mut db, ACCOUNT, id, "件名", "本文の検索語").expect("body");
-        apply_batch(
+        search::update_message_text(&mut db, ACCOUNT, id, "旧題テスト・件名", "本文の検索語")
+            .expect("body");
+        run(
             &mut db,
-            ACCOUNT,
-            "inbox",
             0,
             5,
             2,
-            &[message(1, "件名", "[]")],
+            1,
+            ScanState::Complete,
+            &[message(1, "更新題テスト・件名", "[]")],
         )
         .expect("b");
+        assert!(search(&mut db, "旧題テスト").is_empty());
+        assert_eq!(search(&mut db, "更新題テスト").len(), 1);
         assert_eq!(search(&mut db, "検索語").len(), 1);
+    }
+
+    #[test]
+    fn checkpoints_are_monotonic_and_support_the_maximum_uidnext() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            4_294_967_296,
+            u32::MAX,
+            ScanState::Complete,
+            &[message(u32::MAX, "最大UID", "[]")],
+        )
+        .expect("maximum UID");
+        let checkpoint: (i64, i64, i64, String) = db
+            .query_row(
+                "SELECT epoch, uidvalidity, committed_uid, scan_state FROM sync_checkpoints",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("checkpoint");
+        assert_eq!(
+            checkpoint,
+            (0, 5, i64::from(u32::MAX), "complete".to_owned())
+        );
+        assert!(matches!(
+            run(&mut db, 0, 5, 10, 2, ScanState::InProgress, &[]),
+            Err(SyncError::InvalidCheckpoint)
+        ));
+        let stored_uid: i64 = db
+            .query_row("SELECT committed_uid FROM sync_checkpoints", [], |row| {
+                row.get(0)
+            })
+            .expect("checkpoint unchanged");
+        assert_eq!(stored_uid, i64::from(u32::MAX));
     }
 
     #[test]
     fn uidvalidity_change_discards_old_uids_and_bumps_the_epoch() {
         let mut db = store();
-        apply_batch(
+        run(
             &mut db,
-            ACCOUNT,
-            "inbox",
             0,
             5,
             2,
+            1,
+            ScanState::Complete,
             &[message(1, "旧メール", "[]")],
         )
         .expect("old");
-        let outcome = apply_batch(
+        let outcome = run(
             &mut db,
-            ACCOUNT,
-            "inbox",
             0,
             6,
             2,
+            1,
+            ScanState::Complete,
             &[message(1, "新メール", "[]")],
         )
         .expect("new generation");
@@ -263,13 +420,13 @@ mod tests {
         assert_eq!(search(&mut db, "新メール").len(), 1);
         search::check_search_index_integrity(&db).expect("integrity");
         assert!(matches!(
-            apply_batch(
+            run(
                 &mut db,
-                ACCOUNT,
-                "inbox",
                 0,
                 6,
+                3,
                 2,
+                ScanState::Complete,
                 &[message(2, "遅延", "[]")]
             ),
             Err(SyncError::StaleEpoch)
@@ -280,7 +437,7 @@ mod tests {
     fn a_failing_batch_rolls_back_everything_including_the_checkpoint() {
         let mut db = store();
         let bad = [message(1, "成功前", "[]"), message(0, "不正UID", "[]")];
-        assert!(apply_batch(&mut db, ACCOUNT, "inbox", 0, 5, 9, &bad).is_err());
+        assert!(run(&mut db, 0, 5, 9, 2, ScanState::Complete, &bad).is_err());
         let (messages, validity): (i64, Option<i64>) = db
             .query_row(
                 "SELECT (SELECT count(*) FROM messages), uidvalidity FROM folders",
@@ -296,7 +453,19 @@ mod tests {
         let mut db = store();
         let other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         assert!(matches!(
-            apply_batch(&mut db, other, "inbox", 0, 5, 2, &[]),
+            apply_batch(
+                &mut db,
+                &BatchContext {
+                    account_id: other,
+                    folder_id: "inbox",
+                    expected_epoch: 0,
+                    uidvalidity: 5,
+                    uidnext: 2,
+                    committed_uid: 0,
+                    scan_state: ScanState::Initial,
+                },
+                &[]
+            ),
             Err(SyncError::UnknownFolder)
         ));
     }

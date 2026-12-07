@@ -577,6 +577,30 @@ pub fn write_message_document(
     Ok(true)
 }
 
+pub fn update_message_metadata(
+    transaction: &Connection,
+    account_id: &str,
+    message_id: i64,
+    subject: &str,
+    sender: &str,
+) -> rusqlite::Result<bool> {
+    let updated = transaction.execute(
+        "UPDATE messages SET sender = ?1 WHERE id = ?2 AND account_id = ?3",
+        params![normalize_sender(sender), message_id, account_id],
+    )?;
+    if updated != 1 {
+        return Ok(false);
+    }
+    let document_updated = transaction.execute(
+        "UPDATE message_search_documents SET subject = ?1 WHERE id = ?2 AND account_id = ?3",
+        params![normalize(subject), message_id, account_id],
+    )?;
+    if document_updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(true)
+}
+
 // Normalization happens in Rust, so text updates go through this helper instead of an SQL
 // trigger. The metadata row and FTS row must both belong to the caller's account.
 pub fn update_message_text(

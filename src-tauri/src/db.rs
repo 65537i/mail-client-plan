@@ -29,7 +29,25 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "search_on_messages",
         sql: search::PRODUCT_SCHEMA_SQL,
     },
+    Migration {
+        version: 4,
+        name: "sync_checkpoints",
+        sql: SYNC_CHECKPOINTS_SCHEMA_SQL,
+    },
 ];
+
+const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
+    CREATE TABLE sync_checkpoints (
+        folder_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL CHECK (epoch >= 0),
+        uidvalidity INTEGER NOT NULL CHECK (uidvalidity BETWEEN 1 AND 4294967295),
+        committed_uid INTEGER NOT NULL CHECK (committed_uid BETWEEN 0 AND 4294967295),
+        scan_state TEXT NOT NULL CHECK (scan_state IN ('initial', 'in_progress', 'complete')),
+        FOREIGN KEY (folder_id, account_id)
+            REFERENCES folders (id, account_id) ON DELETE CASCADE
+    ) STRICT;
+";
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
 // attached to another account's rows. IMAP references are account + folder + UIDVALIDITY + UID.
@@ -348,9 +366,10 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 3);
+        assert_eq!(schema_version(&connection).expect("version"), 4);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
+        assert!(table_exists(&connection, "sync_checkpoints"));
         let stored: String = connection
             .query_row(
                 "SELECT checksum FROM schema_migrations WHERE version = 1",
@@ -478,7 +497,7 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 3);
+        assert_eq!(schema_version(&reopened).expect("version"), 4);
     }
 
     fn migrated() -> Connection {
@@ -536,6 +555,20 @@ mod tests {
         let backup = Connection::open(backup_path(&path, 1, 2)).expect("open backup");
         assert_eq!(schema_version(&backup).expect("backup version"), 1);
         assert!(!table_exists(&backup, "messages"));
+    }
+
+    #[test]
+    fn v4_upgrade_from_an_existing_v3_database_keeps_a_backup() {
+        let directory = TemporaryDirectory::new("v3-to-v4");
+        let path = directory.0.join("mail.db");
+        let connection = Connection::open(&path).expect("open");
+        migrate(&connection, &MIGRATIONS[..3], Some(&path)).expect("v3");
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v4");
+        assert_eq!(schema_version(&connection).expect("version"), 4);
+        assert!(table_exists(&connection, "sync_checkpoints"));
+        let backup = Connection::open(backup_path(&path, 3, 4)).expect("open backup");
+        assert_eq!(schema_version(&backup).expect("backup version"), 3);
+        assert!(!table_exists(&backup, "sync_checkpoints"));
     }
 
     #[test]

@@ -87,7 +87,7 @@ UIDはメールボックス内でのみ有効。Message-IDは欠落・重複す�
 | messages | id, account_id, folder_id, uidvalidity, uid, envelope, internal_date, flags, modseq, body_state, blob_id。UNIQUE(account_id, folder_id, uidvalidity, uid) |
 | mime_parts | id, message_id, part_id, media_type, safe_display_name, cid, size, blob_id |
 | blobs | id random, relative_path, hash, byte_size, complete, ref_count。パスはRust生成 |
-| sync_checkpoints | folder_id, epoch, committed_uid, scan_state。コミット済み範囲のみ |
+| sync_checkpoints | folder_id, account_id, epoch, uidvalidity, committed_uid, scan_state。複合FKでfolder/accountを拘束し、batchと同一transactionでコミット済み範囲のみを記録 |
 | pending_operations | id UUID, account_id, target_snapshot, kind, desired_state, base_modseq, status, attempts, next_retry_at |
 | drafts | id, account_id, revision, envelope, body, attachment_refs, updated_at |
 | outbox | id UUID, draft_id, revision, immutable_mime_blob, message_id_header, envelope, state, attempt_id, smtp_result, sent_copy_state |
