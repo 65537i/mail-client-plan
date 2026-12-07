@@ -100,7 +100,7 @@ impl From<rusqlite::Error> for SyncError {
 pub fn queue_flag_operation(
     connection: &mut Connection,
     operation: &FlagOperation<'_>,
-) -> Result<(), SyncError> {
+) -> Result<String, SyncError> {
     if !valid_uuid(operation.id)
         || operation.uidvalidity == 0
         || operation.uid == 0
@@ -132,7 +132,13 @@ pub fn queue_flag_operation(
         "INSERT INTO pending_operations
          (id, account_id, target_folder_id, target_uidvalidity, target_uid, kind,
           desired_state, base_modseq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT
+             (account_id, target_folder_id, target_uidvalidity, target_uid, kind)
+             WHERE status = 'pending'
+         DO UPDATE SET desired_state = excluded.desired_state,
+                       base_modseq = excluded.base_modseq,
+                       attempts = 0, next_retry_at = NULL",
         params![
             operation.id,
             operation.account_id,
@@ -148,8 +154,22 @@ pub fn queue_flag_operation(
                 .map_err(|_| { SyncError::InvalidOperation })?
         ],
     )?;
+    let id: String = transaction.query_row(
+        "SELECT id FROM pending_operations
+         WHERE account_id = ?1 AND target_folder_id = ?2
+           AND target_uidvalidity = ?3 AND target_uid = ?4
+           AND kind = ?5 AND status = 'pending'",
+        params![
+            operation.account_id,
+            operation.folder_id,
+            operation.uidvalidity,
+            operation.uid,
+            operation.kind.as_str()
+        ],
+        |row| row.get(0),
+    )?;
     transaction.commit()?;
-    Ok(())
+    Ok(id)
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -665,6 +685,70 @@ mod tests {
             })
             .expect("retained operation");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn pending_desired_flags_coalesce_per_account_message_and_flag() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let first = flag_operation(
+            "55555555-5555-4555-8555-555555555555",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let first_id = queue_flag_operation(&mut db, &first).expect("first desired state");
+        let mut replacement = flag_operation(
+            "66666666-6666-4666-8666-666666666666",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        replacement.desired_state = false;
+        replacement.base_modseq = Some(8);
+        assert_eq!(
+            queue_flag_operation(&mut db, &replacement).expect("coalesced state"),
+            first_id
+        );
+        let (count, desired, base_modseq): (i64, String, i64) = db
+            .query_row(
+                "SELECT count(*), max(desired_state), max(base_modseq)
+                 FROM pending_operations WHERE kind = 'set_seen'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("coalesced operation");
+        assert_eq!((count, desired.as_str(), base_modseq), (1, "0", 8));
+
+        let mut other_kind = flag_operation(
+            "77777777-7777-4777-8777-777777777777",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        other_kind.kind = FlagKind::Flagged;
+        assert_eq!(
+            queue_flag_operation(&mut db, &other_kind).expect("different flag"),
+            other_kind.id
+        );
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM pending_operations", [], |row| {
+                row.get(0)
+            })
+            .expect("operations");
+        assert_eq!(count, 2);
     }
 
     #[test]

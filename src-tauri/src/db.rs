@@ -39,6 +39,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "pending_flag_operations",
         sql: PENDING_OPERATIONS_SCHEMA_SQL,
     },
+    Migration {
+        version: 6,
+        name: "coalesce_pending_flag_operations",
+        sql: COALESCE_PENDING_OPERATIONS_SQL,
+    },
 ];
 
 const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
@@ -83,6 +88,13 @@ const PENDING_OPERATIONS_SCHEMA_SQL: &str = "
     BEGIN
         SELECT RAISE(ABORT, 'pending operation target is immutable');
     END;
+";
+
+const COALESCE_PENDING_OPERATIONS_SQL: &str = "
+    CREATE UNIQUE INDEX pending_operations_one_pending_flag
+        ON pending_operations
+            (account_id, target_folder_id, target_uidvalidity, target_uid, kind)
+        WHERE status = 'pending';
 ";
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
@@ -402,7 +414,7 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 5);
+        assert_eq!(schema_version(&connection).expect("version"), 6);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
         assert!(table_exists(&connection, "sync_checkpoints"));
@@ -534,7 +546,7 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 5);
+        assert_eq!(schema_version(&reopened).expect("version"), 6);
     }
 
     fn migrated() -> Connection {
@@ -614,12 +626,42 @@ mod tests {
         let path = directory.0.join("mail.db");
         let connection = Connection::open(&path).expect("open");
         migrate(&connection, &MIGRATIONS[..4], Some(&path)).expect("v4");
-        migrate(&connection, MIGRATIONS, Some(&path)).expect("v5");
+        migrate(&connection, &MIGRATIONS[..5], Some(&path)).expect("v5");
         assert_eq!(schema_version(&connection).expect("version"), 5);
         assert!(table_exists(&connection, "pending_operations"));
         let backup = Connection::open(backup_path(&path, 4, 5)).expect("open backup");
         assert_eq!(schema_version(&backup).expect("backup version"), 4);
         assert!(!table_exists(&backup, "pending_operations"));
+    }
+
+    #[test]
+    fn v6_upgrade_adds_pending_operation_coalescing_index_and_keeps_a_backup() {
+        let directory = TemporaryDirectory::new("v5-to-v6");
+        let path = directory.0.join("mail.db");
+        let connection = Connection::open(&path).expect("open");
+        migrate(&connection, &MIGRATIONS[..5], Some(&path)).expect("v5");
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v6");
+        assert_eq!(schema_version(&connection).expect("version"), 6);
+        let index_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'pending_operations_one_pending_flag')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index");
+        assert!(index_exists);
+        let backup = Connection::open(backup_path(&path, 5, 6)).expect("open backup");
+        assert_eq!(schema_version(&backup).expect("backup version"), 5);
+        let backup_index_exists: bool = backup
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'pending_operations_one_pending_flag')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("backup index");
+        assert!(!backup_index_exists);
     }
 
     #[test]
