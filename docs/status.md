@@ -4,11 +4,17 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 10: desired flag operation の永続化と UIDVALIDITY block (migration v5)
+
+- v5 に `pending_operations` を追加。現在の slice は seen / flagged の desired-state operation のみを受け付け、account・folder・UIDVALIDITY・UIDを固定参照として保持する。status / attempts / retry時刻を制約し、target identity の更新をtriggerで拒否。未解決operationがあればaccount削除を拒否して黙示消去を防ぐ。
+- `queue_flag_operation` はcanonical UUIDと実在するaccount-scoped message referenceを検証して保存。UIDVALIDITY変更では該当する pending / in_progress 操作を削除せず `blocked_uidvalidity` にし、自動再適用しない。変更を含むbatchが失敗した場合、操作状態とmessage/checkpointも同じtransactionでrollback。
+- 検証(ローカル Windows ARM64): lib 30 passed(新規: v4→v5 backup migration、flag scope、account削除保護、UIDVALIDITY block保持、rollback)、PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。CI未実行。UI、同一対象operation集約、サーバSTORE/競合解決、move/trash/deleteは未実装。
+
 ### Phase 07 slice 9: 同期チェックポイントの永続化 (migration v4)
 
 - v4 で `sync_checkpoints` を追加。folder/account複合FK、UIDVALIDITY、epoch、committed UID、scan stateを保存し、同期message batchと同一transactionで確定する。v3既存DBからのforward migrationとv3 backup保持を試験。
 - `sync_store::apply_batch` はcheckpoint後退・UIDNEXT範囲外・checkpointより先のUIDを拒否し、UIDNEXT=2^32 / UID=u32::MAXを扱う。再同期時はsubject/senderのmetadataを更新しつつ取得済み本文を保持。UIDVALIDITY変更では新epochにcheckpointを移行し、古いepochの書込みを拒否する。
-- 検証(ローカル Windows ARM64): lib 28 passed、PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt OK。slice 8 の full CI Run 47820393980 は6環境すべてsuccess(コミット `da62bc4`)。slice 9のCIは未実行。`pending_operations`は未実装のためUIDVALIDITY変更時の保留操作を停止・保留する処理は未対応。実IMAP adapterも未接続。
+- 検証(ローカル Windows ARM64): lib 28 passed、PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt OK。CI: full Run 47831146330 は6環境すべてsuccess(コミット `19757ce`)。実IMAP adapterは未接続。
 
 ### Phase 07 slice 8: 同期結果の永続化境界 (sync_store)
 
@@ -981,7 +987,7 @@ quoted-printable診断境界（00C / AC-04前提）: 合成入力で`=GG`は本�
 
 - Windows / macOS hosted audit（x64・ARM64・macOS arm64 / Intel、`3c42b7c`時点）は成功済み。残りは全descendant process coverage、macOSの全WebKit process coverage、対象最低OS実機試験、遅延System eventに対する10秒待機（canary close後）の反復安定性。変更をcommit/pushした後は旧runをRe-runせず最新のbranch / mainからRun workflowを使う。`all / full`は全OS検証が必要な節目に実施する。
 - AC-06 SecretStore: Linux / macOSの利用不可fail-closed、Windowsの実store上限超過拒否（keyringのサイズ検査）は成功済み。残りはWindows Credential Managerの実際のaccess denied / lock（制限付きtokenなどのOS側拒否）、macOSのlocked keychain / 利用者拒否、実IMAP/SMTP実装後のAC-06契約のprotocol adapter接続。
-- ADR-006の検索は製品DB(migration v3)、validated use case、Tauri commandおよびtransactional sync store(slice 1〜9)まで接続済み。残りは実IMAP adapterからsync storeへの接続と実adapter相当のデータ付きE2E、UIDVALIDITY変更時の`pending_operations`停止・保留、DB単一instance lock・空き容量確認・migration失敗時の復旧案内、短いqueryのtruncated表示、cancel / timeout、UI、TS型契約。100k性能測定はbaseline 8GiB機で反復する。
+- ADR-006の検索は製品DB(migration v3)、validated use case、Tauri command、transactional sync store / checkpointおよびdesired flag操作の安全な保留(slice 1〜10)まで接続済み。残りは実IMAP adapterからsync storeへの接続と実adapter相当のデータ付きE2E、pending flagの再送 / conflict解決と同一対象操作集約、DB単一instance lock・空き容量確認・migration失敗時の復旧案内、短いqueryのtruncated表示、cancel / timeout、UI、TS型契約。100k性能測定はbaseline 8GiB機で反復する。
 - ADR-002のasync-imap候補は採用未確定。固定0.12.0のuid_fetchがtag付きNO / BADや完了応答なしEOFを通常stream終端として隠すため、この経路の本番採用をblockする。公開run_command / read_responseでtag付きOKを必須確認し、失敗 / 中断時に所有sessionを破棄し未確定の完全literalを回収する限定PoCは成功。candidate内部の途中literal回収・literal読込資源制限は限定PoCとADR記録済みで未解決。unsolicited queue溢れの無通知破棄とaccount identity欠落は再現済み（製品adapterでの再照合・identity付与が必須）。次は上流修正 / 別候補（imap-codec系）の評価か製品adapter設計への反映で、欠陥再現testsの成功をgate合格としない。
 - SMTPのTLS / STARTTLS接続・認証・合成本文送信はローカルPoC成功。MIME候補・制限adapter・stream上限・非同期deadline / cancellation・文字コード / 重複CID / 添付名診断・指定長readerはunit5 + integration59 = 64 tests確認済み。指定長readerは後続bytesを保持するが実IMAPには未接続。復号後100MiBはunit budget計算と実EMLのcharset展開で境界前後を検証済み。通常・inlineのbase64添付25MiB境界と、quoted-printable添付messageの3段解析上限・超過時Incompleteも確認。RFC 2231 continuationの文字途中分割では名前の置換を検出し、元EMLを保持して診断するが完全復元は未解決。Shift_JIS / EUC-JP / ISO-2022-JP不正sequenceのU+FFFD化に加え、UTF-16LE / BE odd byteの黙示切捨てとunpaired surrogateの置換、quoted-printable不正escapeでの未検知・`=` / `=A`脱落と`=\rX`のCR消失、hard line末尾空白の除去またはencoded whitespace保持、EOF末尾空白保持、単独CR消失、行長未検証、混在hard line endingのLF正規化、soft break後のhard line style保持、multipart opening / closing boundary直前soft breakによる1〜2 byte silent loss（`=`後のspace / tabでも再現）とprofile依存のdebug panic / release本文破損を確認した。現行候補parserは診断されない本文損失とprofile依存のboundary破損があるため採用blocker。現在の診断は全変換損失・不完全解析を網羅できず、解析中の資源消費制限も未解決。lost response PoCを本番の再送判断へ直接流用せず、Phase 05で永続Outboxの送出境界・unknown・明示再送契約へ接続する。
 - MIME新規候補群の一括static hard-gate screeningは完了したが通過候補なし。独立bounded scannerはRFC 5322 headers、iterative multipart / `message/rfc822` structure、4,096 parts / depth 30、borrowed body ranges、incremental transfer / charset decoding、nested shared budgets、charset / QP diagnosticsとfuzz harnessまで実装済み。license metadata / 同梱fileの限定レビューも記録したが、法的配布承認や全アプリSBOM監査ではない。次はnative `all / full`の4 runnerで既存MIME targetを実行し、Windows / macOS runtime証跡を確認する。fuzz sanitizer実行はLinux nightlyだけとし、production/default buildから除外したままにする。AC-04 / MIME採用gateは未達。

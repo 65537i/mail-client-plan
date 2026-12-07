@@ -44,6 +44,32 @@ pub struct BatchContext<'a> {
     pub scan_state: ScanState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagKind {
+    Seen,
+    Flagged,
+}
+
+impl FlagKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Seen => "set_seen",
+            Self::Flagged => "set_flagged",
+        }
+    }
+}
+
+pub struct FlagOperation<'a> {
+    pub id: &'a str,
+    pub account_id: &'a str,
+    pub folder_id: &'a str,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub kind: FlagKind,
+    pub desired_state: bool,
+    pub base_modseq: Option<u64>,
+}
+
 impl ScanState {
     fn as_str(self) -> &'static str {
         match self {
@@ -59,7 +85,9 @@ pub enum SyncError {
     UnknownFolder,
     /// The batch was produced for an epoch that is no longer current.
     StaleEpoch,
+    StaleMessage,
     InvalidCheckpoint,
+    InvalidOperation,
     Sqlite(rusqlite::Error),
 }
 
@@ -67,6 +95,73 @@ impl From<rusqlite::Error> for SyncError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
     }
+}
+
+pub fn queue_flag_operation(
+    connection: &mut Connection,
+    operation: &FlagOperation<'_>,
+) -> Result<(), SyncError> {
+    if !valid_uuid(operation.id)
+        || operation.uidvalidity == 0
+        || operation.uid == 0
+        || operation
+            .base_modseq
+            .is_some_and(|value| i64::try_from(value).is_err())
+    {
+        return Err(SyncError::InvalidOperation);
+    }
+    let transaction = connection.transaction()?;
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM messages
+             WHERE account_id = ?1 AND folder_id = ?2
+               AND uidvalidity = ?3 AND uid = ?4
+         )",
+        params![
+            operation.account_id,
+            operation.folder_id,
+            operation.uidvalidity,
+            operation.uid
+        ],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(SyncError::StaleMessage);
+    }
+    transaction.execute(
+        "INSERT INTO pending_operations
+         (id, account_id, target_folder_id, target_uidvalidity, target_uid, kind,
+          desired_state, base_modseq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            operation.id,
+            operation.account_id,
+            operation.folder_id,
+            operation.uidvalidity,
+            operation.uid,
+            operation.kind.as_str(),
+            if operation.desired_state { "1" } else { "0" },
+            operation
+                .base_modseq
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| { SyncError::InvalidOperation })?
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn valid_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && [8, 13, 18, 23]
+            .into_iter()
+            .all(|index| bytes[index] == b'-')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
 }
 
 pub fn apply_batch(
@@ -104,6 +199,14 @@ pub fn apply_batch(
     let reset = stored_validity.is_some_and(|value| value != i64::from(*uidvalidity));
     if reset {
         // Old UIDs must never be applied to the new mailbox generation.
+        transaction.execute(
+            "UPDATE pending_operations
+             SET status = 'blocked_uidvalidity', next_retry_at = NULL
+             WHERE account_id = ?1 AND target_folder_id = ?2
+               AND target_uidvalidity != ?3
+               AND status IN ('pending', 'in_progress')",
+            params![account_id, folder_id, uidvalidity],
+        )?;
         transaction.execute(
             "DELETE FROM messages WHERE folder_id = ?1 AND account_id = ?2",
             params![folder_id, account_id],
@@ -291,6 +394,25 @@ mod tests {
         )
     }
 
+    fn flag_operation<'a>(
+        id: &'a str,
+        account_id: &'a str,
+        folder_id: &'a str,
+        uidvalidity: u32,
+        uid: u32,
+    ) -> FlagOperation<'a> {
+        FlagOperation {
+            id,
+            account_id,
+            folder_id,
+            uidvalidity,
+            uid,
+            kind: FlagKind::Seen,
+            desired_state: true,
+            base_modseq: Some(7),
+        }
+    }
+
     #[test]
     fn synced_messages_become_searchable_and_resync_is_idempotent() {
         let mut db = store();
@@ -405,6 +527,17 @@ mod tests {
             &[message(1, "旧メール", "[]")],
         )
         .expect("old");
+        queue_flag_operation(
+            &mut db,
+            &flag_operation(
+                "11111111-1111-4111-8111-111111111111",
+                ACCOUNT,
+                "inbox",
+                5,
+                1,
+            ),
+        )
+        .expect("queue before UIDVALIDITY change");
         let outcome = run(
             &mut db,
             0,
@@ -418,6 +551,18 @@ mod tests {
         assert_eq!((outcome.epoch, outcome.reset), (1, true));
         assert!(search(&mut db, "旧メール").is_empty());
         assert_eq!(search(&mut db, "新メール").len(), 1);
+        let operation: (String, String, i64, i64) = db
+            .query_row(
+                "SELECT status, desired_state, target_uidvalidity, target_uid
+                 FROM pending_operations WHERE id = ?1",
+                ["11111111-1111-4111-8111-111111111111"],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("stale operation retained");
+        assert_eq!(
+            operation,
+            ("blocked_uidvalidity".to_owned(), "1".to_owned(), 5, 1)
+        );
         search::check_search_index_integrity(&db).expect("integrity");
         assert!(matches!(
             run(
@@ -436,8 +581,29 @@ mod tests {
     #[test]
     fn a_failing_batch_rolls_back_everything_including_the_checkpoint() {
         let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            3,
+            1,
+            ScanState::Complete,
+            &[message(1, "旧メール", "[]")],
+        )
+        .expect("initial state");
+        queue_flag_operation(
+            &mut db,
+            &flag_operation(
+                "22222222-2222-4222-8222-222222222222",
+                ACCOUNT,
+                "inbox",
+                5,
+                1,
+            ),
+        )
+        .expect("queue");
         let bad = [message(1, "成功前", "[]"), message(0, "不正UID", "[]")];
-        assert!(run(&mut db, 0, 5, 9, 2, ScanState::Complete, &bad).is_err());
+        assert!(run(&mut db, 0, 6, 9, 1, ScanState::Complete, &bad).is_err());
         let (messages, validity): (i64, Option<i64>) = db
             .query_row(
                 "SELECT (SELECT count(*) FROM messages), uidvalidity FROM folders",
@@ -445,7 +611,60 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("state");
-        assert_eq!((messages, validity), (0, None));
+        assert_eq!((messages, validity), (1, Some(5)));
+        let status: String = db
+            .query_row(
+                "SELECT status FROM pending_operations WHERE id = ?1",
+                ["22222222-2222-4222-8222-222222222222"],
+                |row| row.get(0),
+            )
+            .expect("operation rollback");
+        assert_eq!(status, "pending");
+    }
+
+    #[test]
+    fn queued_flag_operations_are_scoped_and_account_deletion_cannot_drop_them() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        queue_flag_operation(
+            &mut db,
+            &flag_operation(
+                "33333333-3333-4333-8333-333333333333",
+                ACCOUNT,
+                "inbox",
+                5,
+                1,
+            ),
+        )
+        .expect("queue desired state");
+        let other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        assert!(matches!(
+            queue_flag_operation(
+                &mut db,
+                &flag_operation("44444444-4444-4444-8444-444444444444", other, "inbox", 5, 1)
+            ),
+            Err(SyncError::StaleMessage)
+        ));
+        assert!(
+            db.execute("DELETE FROM accounts WHERE id = ?1", [ACCOUNT])
+                .is_err(),
+            "pending operations must not be silently deleted with their account"
+        );
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM pending_operations", [], |row| {
+                row.get(0)
+            })
+            .expect("retained operation");
+        assert_eq!(count, 1);
     }
 
     #[test]

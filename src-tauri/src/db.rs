@@ -34,6 +34,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "sync_checkpoints",
         sql: SYNC_CHECKPOINTS_SCHEMA_SQL,
     },
+    Migration {
+        version: 5,
+        name: "pending_flag_operations",
+        sql: PENDING_OPERATIONS_SCHEMA_SQL,
+    },
 ];
 
 const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
@@ -47,6 +52,37 @@ const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
         FOREIGN KEY (folder_id, account_id)
             REFERENCES folders (id, account_id) ON DELETE CASCADE
     ) STRICT;
+";
+
+const PENDING_OPERATIONS_SCHEMA_SQL: &str = "
+    CREATE TABLE pending_operations (
+        id TEXT PRIMARY KEY CHECK (length(id) = 36),
+        account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE RESTRICT,
+        target_folder_id TEXT NOT NULL,
+        target_uidvalidity INTEGER NOT NULL
+            CHECK (target_uidvalidity BETWEEN 1 AND 4294967295),
+        target_uid INTEGER NOT NULL CHECK (target_uid BETWEEN 1 AND 4294967295),
+        kind TEXT NOT NULL CHECK (kind IN ('set_seen', 'set_flagged')),
+        desired_state TEXT NOT NULL CHECK (desired_state IN ('0', '1')),
+        base_modseq INTEGER CHECK (base_modseq >= 0),
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'in_progress', 'blocked_uidvalidity',
+                              'blocked_conflict', 'completed')),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_retry_at INTEGER,
+        FOREIGN KEY (target_folder_id, account_id)
+            REFERENCES folders (id, account_id) ON DELETE RESTRICT
+    ) STRICT;
+    CREATE INDEX pending_operations_ready
+        ON pending_operations (account_id, status, next_retry_at, id);
+    CREATE INDEX pending_operations_target
+        ON pending_operations
+            (account_id, target_folder_id, target_uidvalidity, target_uid, status);
+    CREATE TRIGGER pending_operation_target_immutable
+        BEFORE UPDATE OF id, account_id, target_folder_id, target_uidvalidity, target_uid ON pending_operations
+    BEGIN
+        SELECT RAISE(ABORT, 'pending operation target is immutable');
+    END;
 ";
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
@@ -366,10 +402,11 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 4);
+        assert_eq!(schema_version(&connection).expect("version"), 5);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
         assert!(table_exists(&connection, "sync_checkpoints"));
+        assert!(table_exists(&connection, "pending_operations"));
         let stored: String = connection
             .query_row(
                 "SELECT checksum FROM schema_migrations WHERE version = 1",
@@ -497,7 +534,7 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 4);
+        assert_eq!(schema_version(&reopened).expect("version"), 5);
     }
 
     fn migrated() -> Connection {
@@ -563,12 +600,26 @@ mod tests {
         let path = directory.0.join("mail.db");
         let connection = Connection::open(&path).expect("open");
         migrate(&connection, &MIGRATIONS[..3], Some(&path)).expect("v3");
-        migrate(&connection, MIGRATIONS, Some(&path)).expect("v4");
+        migrate(&connection, &MIGRATIONS[..4], Some(&path)).expect("v4");
         assert_eq!(schema_version(&connection).expect("version"), 4);
         assert!(table_exists(&connection, "sync_checkpoints"));
         let backup = Connection::open(backup_path(&path, 3, 4)).expect("open backup");
         assert_eq!(schema_version(&backup).expect("backup version"), 3);
         assert!(!table_exists(&backup, "sync_checkpoints"));
+    }
+
+    #[test]
+    fn v5_upgrade_from_an_existing_v4_database_keeps_a_backup() {
+        let directory = TemporaryDirectory::new("v4-to-v5");
+        let path = directory.0.join("mail.db");
+        let connection = Connection::open(&path).expect("open");
+        migrate(&connection, &MIGRATIONS[..4], Some(&path)).expect("v4");
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v5");
+        assert_eq!(schema_version(&connection).expect("version"), 5);
+        assert!(table_exists(&connection, "pending_operations"));
+        let backup = Connection::open(backup_path(&path, 4, 5)).expect("open backup");
+        assert_eq!(schema_version(&backup).expect("backup version"), 4);
+        assert!(!table_exists(&backup, "pending_operations"));
     }
 
     #[test]

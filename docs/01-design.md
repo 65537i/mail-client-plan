@@ -88,7 +88,7 @@ UIDはメールボックス内でのみ有効。Message-IDは欠落・重複す�
 | mime_parts | id, message_id, part_id, media_type, safe_display_name, cid, size, blob_id |
 | blobs | id random, relative_path, hash, byte_size, complete, ref_count。パスはRust生成 |
 | sync_checkpoints | folder_id, account_id, epoch, uidvalidity, committed_uid, scan_state。複合FKでfolder/accountを拘束し、batchと同一transactionでコミット済み範囲のみを記録 |
-| pending_operations | id UUID, account_id, target_snapshot, kind, desired_state, base_modseq, status, attempts, next_retry_at |
+| pending_operations | id UUID, account_id, target_folder_id + target_uidvalidity + target_uidの不変参照, kind, desired_state, base_modseq, status, attempts, next_retry_at。対象folder/account複合FK |
 | drafts | id, account_id, revision, envelope, body, attachment_refs, updated_at |
 | outbox | id UUID, draft_id, revision, immutable_mime_blob, message_id_header, envelope, state, attempt_id, smtp_result, sent_copy_state |
 | search_documents | rowid, account_id, message_id, normalized_subject, normalized_body, addresses, normalization_version |
@@ -126,7 +126,7 @@ IMAP4rev1を基本互換とし、rev2 / UIDPLUS / MOVE / CONDSTORE / QRESYNC / I
 
 キャッシュ済み本文・添付だけを閲覧可能とし、未取得は「未ダウンロード」と表示する。「全件オフライン」は明示設定・容量確認・進捗付き別ジョブ。初期キャッシュ予算2GiB、本文は選択時、添付は明示取得。下書き・未送信メールは自動eviction対象にしない。
 
-Phase 04以降の変更は、ローカル表示更新とpending_operations追加を同一トランザクションにする。既読・スターはtoggleではなくdesired stateを記録し、同一対象の操作を集約する。CONDSTORE利用時は条件付きSTORE、非対応では再取得して競合を検知できる範囲を説明する。
+Phase 04以降の変更は、ローカル表示更新とpending_operations追加を同一トランザクションにする。既読・スターはtoggleではなくdesired stateを記録し、同一対象の操作を集約する。現行スライスはseen / flaggedのdesired stateを永続化する基礎までで、UI・同一対象の集約・サーバ反映は未実装。UIDVALIDITY変更時は該当参照を削除せずblocked_uidvalidityへ遷移させる。CONDSTORE利用時は条件付きSTORE、非対応では再取得して競合を検知できる範囲を説明する。
 
 移動はMOVE対応を優先。非対応はCOPY → UIDPLUS等で結果特定 → 元の削除へ進む。結果を特定できない場合は曖昧状態にして破壊的処理を止める。他アカウントへの移動は初版非対応。UIDPLUSなしで無関係な\Deletedまで消す一般EXPUNGEを自動発行しない。ゴミ箱移動と完全削除は別操作、完全削除はオンラインで対象を再確認する。
 
