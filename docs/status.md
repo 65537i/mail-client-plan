@@ -4,11 +4,17 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 13: pending flag の replay と modseq conflict state
+
+- `begin_pending_flag_operation` は`pending`操作を`in_progress`へ遷移し、attemptsを増やしてone-shotのreplay対象を返す。`complete_pending_flag_operation`は成功時に`completed`へ遷移し、新しいpending状態がない場合だけlocal overrideを解決する。後続pendingがある場合はoverrideを維持する。
+- 同期batchが受け取ったmodseqが`base_modseq`と異なる場合、該当`pending/in_progress`操作を`blocked_conflict`へ遷移し、local overrideは保持する。UIDVALIDITY変更と同様に自動再適用しない。
+- 検証(ローカル Windows ARM64): lib 36 passed(追加: replay once / completion / override解決とmodseq conflict block)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。CI: full Run 48057449958 は6環境すべてsuccess(コミット `7fce00a`)。実IMAP STOREの送信、retry scheduling、in-progress crash recoveryは未実装。
+
 ### Phase 07 slice 12: local flag override と desired operation の原子保存 (migration v7)
 
 - `messages` にnullable `seen_override` / `flagged_override` を追加。NULLはサーバ状態、0/1はローカルdesired state。`queue_flag_operation` はpending操作の追加・集約とoverride更新を同一transactionで実行し、DB失敗時は両方rollback。
 - `flag_override` でaccount + folder + UIDVALIDITY + UIDに限定してローカルoverrideを取得可能。通常のサーバmetadata再同期はoverrideを保ち、UIDVALIDITY resetでは旧messageとoverrideを削除し、旧operationはblockedで保持する。
-- 検証(ローカル Windows ARM64): lib 34 passed(追加: v6→v7 backup migration、ローカルoverride/サーバmetadata同期中の保持、overrideとoperationのrollback)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。CI未実行。UI表示、サーバSTORE成功後のoverride解決、operation replay/conflict処理は未実装。
+- 検証(ローカル Windows ARM64): lib 34 passed(追加: v6→v7 backup migration、ローカルoverride/サーバmetadata同期中の保持、overrideとoperationのrollback)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。CI: full Run 48057449958 は6環境すべてsuccess(コミット `7fce00a`)。UI表示、サーバSTORE成功後のoverride解決、operation replay/conflict処理は未実装。
 
 ### Phase 07 slice 11: pending desired flag の集約 (migration v6)
 

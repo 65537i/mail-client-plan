@@ -230,6 +230,164 @@ pub fn flag_override(
     }
 }
 
+pub fn begin_pending_flag_operation(
+    connection: &mut Connection,
+    operation_id: &str,
+) -> Result<PendingFlagOperation, SyncError> {
+    if !valid_uuid(operation_id) {
+        return Err(SyncError::InvalidOperation);
+    }
+    let transaction = connection.transaction()?;
+    type ReplayRow = (
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        String,
+        String,
+        Option<i64>,
+    );
+    let row: Option<ReplayRow> = transaction
+        .query_row(
+            "SELECT id, target_uidvalidity, target_uid, CAST(desired_state AS INTEGER),
+                    base_modseq, kind, account_id, next_retry_at
+             FROM pending_operations
+             WHERE id = ?1 AND status = 'pending'",
+            [operation_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (id, uidvalidity, uid, desired_state, base_modseq, kind, account_id, _) =
+        row.ok_or(SyncError::InvalidOperation)?;
+    let changed = transaction.execute(
+        "UPDATE pending_operations SET status = 'in_progress', attempts = attempts + 1
+         WHERE id = ?1 AND status = 'pending'",
+        [id.as_str()],
+    )?;
+    if changed != 1 {
+        return Err(SyncError::InvalidOperation);
+    }
+    transaction.commit()?;
+    Ok(PendingFlagOperation {
+        id,
+        account_id,
+        uidvalidity: u32::try_from(uidvalidity).map_err(|_| SyncError::InvalidOperation)?,
+        uid: u32::try_from(uid).map_err(|_| SyncError::InvalidOperation)?,
+        kind: if kind == "set_seen" {
+            FlagKind::Seen
+        } else {
+            FlagKind::Flagged
+        },
+        desired_state: desired_state == 1,
+        base_modseq,
+    })
+}
+
+pub struct PendingFlagOperation {
+    pub id: String,
+    pub account_id: String,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub kind: FlagKind,
+    pub desired_state: bool,
+    pub base_modseq: Option<i64>,
+}
+
+pub fn complete_pending_flag_operation(
+    connection: &mut Connection,
+    operation_id: &str,
+) -> Result<bool, SyncError> {
+    if !valid_uuid(operation_id) {
+        return Err(SyncError::InvalidOperation);
+    }
+    let transaction = connection.transaction()?;
+    let operation: Option<(String, i64, i64, i64, Option<i64>, String)> = transaction
+        .query_row(
+            "SELECT id, target_uidvalidity, target_uid, CAST(desired_state AS INTEGER),
+                    base_modseq, kind
+             FROM pending_operations
+             WHERE id = ?1 AND status = 'in_progress'",
+            [operation_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, uidvalidity, uid, desired_state, _, kind)) = operation else {
+        return Ok(false);
+    };
+    let account_id: String = transaction.query_row(
+        "SELECT account_id FROM pending_operations WHERE id = ?1",
+        [id.as_str()],
+        |row| row.get(0),
+    )?;
+    let folder_id: String = transaction.query_row(
+        "SELECT target_folder_id FROM pending_operations WHERE id = ?1",
+        [id.as_str()],
+        |row| row.get(0),
+    )?;
+    let newer_pending: i64 = transaction.query_row(
+        "SELECT count(*) FROM pending_operations
+         WHERE account_id = ?1 AND target_folder_id = ?2
+           AND target_uidvalidity = ?3 AND target_uid = ?4
+           AND kind = ?5 AND status = 'pending'",
+        params![account_id, folder_id, uidvalidity, uid, kind],
+        |row| row.get(0),
+    )?;
+    let changed = transaction.execute(
+        "UPDATE pending_operations SET status = 'completed', next_retry_at = NULL
+         WHERE id = ?1 AND status = 'in_progress'",
+        [id.as_str()],
+    )?;
+    if changed != 1 {
+        return Err(SyncError::InvalidOperation);
+    }
+    if newer_pending == 0 {
+        match kind.as_str() {
+            "set_seen" => {
+                transaction.execute(
+                    "UPDATE messages SET seen_override = NULL
+                     WHERE account_id = ?1 AND folder_id = ?2
+                       AND uidvalidity = ?3 AND uid = ?4
+                       AND seen_override = ?5",
+                    params![account_id, folder_id, uidvalidity, uid, desired_state],
+                )?;
+            }
+            "set_flagged" => {
+                transaction.execute(
+                    "UPDATE messages SET flagged_override = NULL
+                     WHERE account_id = ?1 AND folder_id = ?2
+                       AND uidvalidity = ?3 AND uid = ?4
+                       AND flagged_override = ?5",
+                    params![account_id, folder_id, uidvalidity, uid, desired_state],
+                )?;
+            }
+            _ => return Err(SyncError::InvalidOperation),
+        }
+    }
+    transaction.commit()?;
+    Ok(true)
+}
+
 fn valid_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
@@ -341,6 +499,24 @@ pub fn apply_batch(
                 message.envelope
             ],
         )?;
+        if let Some(server_modseq) = message.modseq {
+            transaction.execute(
+                "UPDATE pending_operations
+                 SET status = 'blocked_conflict', next_retry_at = NULL
+                 WHERE account_id = ?1 AND target_folder_id = ?2
+                   AND target_uidvalidity = ?3 AND target_uid = ?4
+                   AND base_modseq IS NOT NULL
+                   AND base_modseq != ?5
+                   AND status IN ('pending', 'in_progress')",
+                params![
+                    account_id,
+                    folder_id,
+                    uidvalidity,
+                    message.uid,
+                    i64::try_from(server_modseq).map_err(|_| SyncError::InvalidCheckpoint)?
+                ],
+            )?;
+        }
         let id: i64 = transaction.query_row(
             "SELECT id FROM messages
              WHERE account_id = ?1 AND folder_id = ?2 AND uidvalidity = ?3 AND uid = ?4",
@@ -590,6 +766,84 @@ mod tests {
             })
             .expect("checkpoint unchanged");
         assert_eq!(stored_uid, i64::from(u32::MAX));
+    }
+
+    #[test]
+    fn pending_flag_operation_replays_once_then_resolves_override() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let operation = flag_operation(
+            "99999999-9999-4999-8999-999999999999",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let id = queue_flag_operation(&mut db, &operation).expect("queue");
+        let replay = begin_pending_flag_operation(&mut db, &id).expect("begin");
+        assert_eq!(replay.uid, 1);
+        assert!(replay.desired_state);
+        assert_eq!(replay.base_modseq, Some(7));
+        assert!(complete_pending_flag_operation(&mut db, &id).expect("complete"));
+        let status: String = db
+            .query_row(
+                "SELECT status FROM pending_operations WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "completed");
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("override"),
+            None
+        );
+    }
+
+    #[test]
+    fn sync_modseq_change_blocks_pending_flag_as_a_conflict() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let operation = flag_operation(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let id = queue_flag_operation(&mut db, &operation).expect("queue");
+        let mut changed = message(1, "対象メール", "[]");
+        changed.modseq = Some(8);
+        run(&mut db, 0, 5, 2, 1, ScanState::Complete, &[changed]).expect("resync");
+        let status: String = db
+            .query_row(
+                "SELECT status FROM pending_operations WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "blocked_conflict");
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("override"),
+            Some(true)
+        );
     }
 
     #[test]
