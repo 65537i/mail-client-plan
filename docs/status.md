@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 15: flag operation の bounded exponential retry
+
+- `fail_pending_flag_operation` は`in_progress`の失敗を`pending`へ戻し、`next_retry_at`をattemptsに基づく指数backoffで設定する。初回1秒、以降倍増し上限300秒。負時刻・不正operation・非in_progress操作は拒否。
+- サーバからacceptedか不明かを推定せず、明示的な失敗だけをretry schedulingへ送る。現在のsliceは実IMAP STOREとは未接続で、unknown resultはこの関数へ流さない。
+- 検証(ローカル Windows ARM64): lib 38 passed(追加: 1秒→2秒と300秒上限)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。前回full Run 48096478493は6 runner中ubuntu-24.04-x64がcancelled、他5はsuccess。全OS再確認は未dispatch。
+
 ### Phase 07 slice 14: process restart 後の in-progress flag recovery
 
 - 起動時/再評価関数 `recover_in_progress_flag_operations` は全ての`in_progress`操作を`pending`へ戻し、next retry時刻を除去して再送可能にする。操作をcompletedに自動遷移せず、サーバacceptedを推定しない。

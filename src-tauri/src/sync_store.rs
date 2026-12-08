@@ -406,6 +406,54 @@ pub fn recover_in_progress_flag_operations(
     Ok(changed)
 }
 
+pub fn retry_delay_milliseconds(attempts: i64) -> i64 {
+    if attempts <= 1 {
+        1_000
+    } else {
+        let shift = u32::try_from(attempts.saturating_sub(1))
+            .unwrap_or(31)
+            .min(31);
+        1_000_i64
+            .checked_mul(1_i64.checked_shl(shift).unwrap_or(i64::MAX))
+            .unwrap_or(300_000)
+            .clamp(1_000, 300_000)
+    }
+}
+
+pub fn fail_pending_flag_operation(
+    connection: &mut Connection,
+    operation_id: &str,
+    failed_at_milliseconds: i64,
+) -> Result<i64, SyncError> {
+    if !valid_uuid(operation_id) || failed_at_milliseconds < 0 {
+        return Err(SyncError::InvalidOperation);
+    }
+    let transaction = connection.transaction()?;
+    let attempts: Option<i64> = transaction
+        .query_row(
+            "SELECT attempts FROM pending_operations
+             WHERE id = ?1 AND status = 'in_progress'",
+            [operation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let attempts = attempts.ok_or(SyncError::InvalidOperation)?;
+    let retry_at = failed_at_milliseconds
+        .checked_add(retry_delay_milliseconds(attempts))
+        .ok_or(SyncError::InvalidOperation)?;
+    let changed = transaction.execute(
+        "UPDATE pending_operations
+         SET status = 'pending', next_retry_at = ?1
+         WHERE id = ?2 AND status = 'in_progress'",
+        params![retry_at, operation_id],
+    )?;
+    if changed != 1 {
+        return Err(SyncError::InvalidOperation);
+    }
+    transaction.commit()?;
+    Ok(retry_at)
+}
+
 fn valid_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
@@ -867,6 +915,46 @@ mod tests {
         let replay = begin_pending_flag_operation(&mut db, &id).expect("retry after recovery");
         assert_eq!(replay.attempts, 2);
         assert!(replay.desired_state);
+    }
+
+    #[test]
+    fn failed_in_progress_operation_waits_for_bounded_exponential_retry() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let operation = flag_operation(
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let id = queue_flag_operation(&mut db, &operation).expect("queue");
+        begin_pending_flag_operation(&mut db, &id).expect("begin");
+        let first_retry = fail_pending_flag_operation(&mut db, &id, 10_000).expect("first failure");
+        assert_eq!(first_retry, 11_000);
+        let status: (String, i64) = db
+            .query_row(
+                "SELECT status, next_retry_at FROM pending_operations WHERE id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("retry state");
+        assert_eq!(status, ("pending".to_owned(), 11_000));
+        begin_pending_flag_operation(&mut db, &id).expect("second attempt");
+        let second_retry =
+            fail_pending_flag_operation(&mut db, &id, 20_000).expect("second failure");
+        assert_eq!(second_retry, 22_000);
+        assert_eq!(retry_delay_milliseconds(1), 1_000);
+        assert_eq!(retry_delay_milliseconds(100), 300_000);
     }
 
     #[test]
