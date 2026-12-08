@@ -247,11 +247,12 @@ pub fn begin_pending_flag_operation(
         String,
         String,
         Option<i64>,
+        i64,
     );
     let row: Option<ReplayRow> = transaction
         .query_row(
             "SELECT id, target_uidvalidity, target_uid, CAST(desired_state AS INTEGER),
-                    base_modseq, kind, account_id, next_retry_at
+                    base_modseq, kind, account_id, next_retry_at, attempts
              FROM pending_operations
              WHERE id = ?1 AND status = 'pending'",
             [operation_id],
@@ -265,11 +266,12 @@ pub fn begin_pending_flag_operation(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )
         .optional()?;
-    let (id, uidvalidity, uid, desired_state, base_modseq, kind, account_id, _) =
+    let (id, uidvalidity, uid, desired_state, base_modseq, kind, account_id, _, attempts) =
         row.ok_or(SyncError::InvalidOperation)?;
     let changed = transaction.execute(
         "UPDATE pending_operations SET status = 'in_progress', attempts = attempts + 1
@@ -292,6 +294,7 @@ pub fn begin_pending_flag_operation(
         },
         desired_state: desired_state == 1,
         base_modseq,
+        attempts: attempts + 1,
     })
 }
 
@@ -303,6 +306,7 @@ pub struct PendingFlagOperation {
     pub kind: FlagKind,
     pub desired_state: bool,
     pub base_modseq: Option<i64>,
+    pub attempts: i64,
 }
 
 pub fn complete_pending_flag_operation(
@@ -386,6 +390,20 @@ pub fn complete_pending_flag_operation(
     }
     transaction.commit()?;
     Ok(true)
+}
+
+pub fn recover_in_progress_flag_operations(
+    connection: &mut Connection,
+) -> Result<usize, SyncError> {
+    let transaction = connection.transaction()?;
+    let changed = transaction.execute(
+        "UPDATE pending_operations
+         SET status = 'pending', next_retry_at = NULL
+         WHERE status = 'in_progress'",
+        [],
+    )?;
+    transaction.commit()?;
+    Ok(changed)
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -806,6 +824,49 @@ mod tests {
             flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("override"),
             None
         );
+    }
+
+    #[test]
+    fn process_restart_requeues_in_progress_flags_without_autocompleting_them() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let operation = flag_operation(
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let id = queue_flag_operation(&mut db, &operation).expect("queue");
+        begin_pending_flag_operation(&mut db, &id).expect("mark in progress");
+        assert_eq!(
+            recover_in_progress_flag_operations(&mut db).expect("recovery"),
+            1
+        );
+        let status: String = db
+            .query_row(
+                "SELECT status FROM pending_operations WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "pending");
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("override"),
+            Some(true)
+        );
+        let replay = begin_pending_flag_operation(&mut db, &id).expect("retry after recovery");
+        assert_eq!(replay.attempts, 2);
+        assert!(replay.desired_state);
     }
 
     #[test]

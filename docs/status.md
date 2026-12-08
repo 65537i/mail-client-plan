@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 14: process restart 後の in-progress flag recovery
+
+- 起動時/再評価関数 `recover_in_progress_flag_operations` は全ての`in_progress`操作を`pending`へ戻し、next retry時刻を除去して再送可能にする。操作をcompletedに自動遷移せず、サーバacceptedを推定しない。
+- 再送開始はattemptsを1増やして`in_progress`へ遷移し、再起動後の再試行でattemptsが継続する。ローカルoverrideとblocked UIDVALIDITY/modseq状態はこの再評価で変更しない。
+- 検証(ローカル Windows ARM64): lib 37 passed(追加: `in_progress`の再起動再評価とattempts継続)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。CI未実行。実IMAP STORE、指数backoff、server unknown resultは未実行。
+
 ### Phase 07 slice 13: pending flag の replay と modseq conflict state
 
 - `begin_pending_flag_operation` は`pending`操作を`in_progress`へ遷移し、attemptsを増やしてone-shotのreplay対象を返す。`complete_pending_flag_operation`は成功時に`completed`へ遷移し、新しいpending状態がない場合だけlocal overrideを解決する。後続pendingがある場合はoverrideを維持する。
