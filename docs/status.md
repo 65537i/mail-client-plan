@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 17: startup で interrupted flag operation を再評価
+
+- `search_command::init` はprofile DBを開いた直後に`recover_in_progress_flag_operations`を呼び、全ての`in_progress`を`pending`へ戻して保存する。recovery失敗ならapp startupはerrorで停止し、silent discardしない。
+- 回帰testは`in_progress` seedをstartup相当のconnection recoveryへ通して`pending`へ遷移することを確認。
+- 検証(ローカル Windows ARM64): lib 41 passed、clippy `-D warnings`、fmt OK。slice 16 full Run 48342749952 は6環境すべてsuccess(コミット `288ccb1`)。実app startup E2E、actual IMAP STORE、retry worker、unknown result UIは未実施。
+
 ### Phase 07 slice 16: ambiguous flag result の自動再送禁止
 
 - migration v8 は`pending_operations.status`へ`blocked_unknown`を追加し、既存operationを保持したままupgradeする。

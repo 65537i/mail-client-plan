@@ -4,6 +4,7 @@
 use crate::{
     db,
     search_api::{self, SearchApiError, SearchRequest, SearchResponse},
+    sync_store,
 };
 use rusqlite::Connection;
 use std::sync::Mutex;
@@ -24,7 +25,9 @@ impl SearchState {
 pub fn init<R: tauri::Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::error::Error>> {
     let directory = app.path().app_data_dir()?;
     std::fs::create_dir_all(&directory)?;
-    let connection = db::open(&directory.join("mail.db"))?;
+    let mut connection = db::open(&directory.join("mail.db"))?;
+    sync_store::recover_in_progress_flag_operations(&mut connection)
+        .map_err(|error| format!("failed to recover pending flag operations: {error:?}"))?;
     app.manage(SearchState::new(connection));
     Ok(())
 }
@@ -105,5 +108,45 @@ mod tests {
             run_search(&state, "main", &request()),
             Err(SearchApiError::Internal)
         );
+    }
+
+    #[test]
+    fn startup_state_recovery_moves_in_progress_operations_back_to_pending() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        db::configure_connection(&connection).expect("configure");
+        db::migrate(&connection, db::MIGRATIONS, None).expect("migrate");
+        connection
+            .execute_batch(
+                "INSERT INTO accounts
+                 (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                 VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'n', '{}', 'u',
+                         'password', 'r', 'active');
+                 INSERT INTO folders (id, account_id, server_name_raw, display_name)
+                 VALUES ('inbox', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+                         'INBOX', 'INBOX');
+                 INSERT INTO messages
+                 (account_id, folder_id, uidvalidity, uid, envelope)
+                 VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'inbox', 5, 1, '{}');
+                 INSERT INTO pending_operations
+                 (id, account_id, target_folder_id, target_uidvalidity, target_uid,
+                  kind, desired_state, base_modseq, status, attempts)
+                 VALUES ('ffffffff-ffff-4fff-8fff-ffffffffffff',
+                         'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'inbox', 5, 1,
+                         'set_seen', '1', 7, 'in_progress', 1);",
+            )
+            .expect("seed");
+        assert_eq!(
+            sync_store::recover_in_progress_flag_operations(&mut connection).expect("recover"),
+            1
+        );
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM pending_operations
+                 WHERE id = 'ffffffff-ffff-4fff-8fff-ffffffffffff'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "pending");
     }
 }
