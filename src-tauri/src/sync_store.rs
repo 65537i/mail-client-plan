@@ -454,6 +454,24 @@ pub fn fail_pending_flag_operation(
     Ok(retry_at)
 }
 
+pub fn mark_pending_flag_operation_unknown(
+    connection: &mut Connection,
+    operation_id: &str,
+) -> Result<bool, SyncError> {
+    if !valid_uuid(operation_id) {
+        return Err(SyncError::InvalidOperation);
+    }
+    let transaction = connection.transaction()?;
+    let changed = transaction.execute(
+        "UPDATE pending_operations
+         SET status = 'blocked_unknown', next_retry_at = NULL
+         WHERE id = ?1 AND status = 'in_progress'",
+        [operation_id],
+    )?;
+    transaction.commit()?;
+    Ok(changed == 1)
+}
+
 fn valid_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
@@ -955,6 +973,47 @@ mod tests {
         assert_eq!(second_retry, 22_000);
         assert_eq!(retry_delay_milliseconds(1), 1_000);
         assert_eq!(retry_delay_milliseconds(100), 300_000);
+    }
+
+    #[test]
+    fn unknown_result_is_blocked_and_never_requeued() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let operation = flag_operation(
+            "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let id = queue_flag_operation(&mut db, &operation).expect("queue");
+        begin_pending_flag_operation(&mut db, &id).expect("begin");
+        assert!(mark_pending_flag_operation_unknown(&mut db, &id).expect("unknown"));
+        let status: (String, Option<i64>) = db
+            .query_row(
+                "SELECT status, next_retry_at FROM pending_operations WHERE id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("unknown state");
+        assert_eq!(status, ("blocked_unknown".to_owned(), None));
+        assert_eq!(
+            recover_in_progress_flag_operations(&mut db).expect("recovery"),
+            0
+        );
+        assert_eq!(
+            flag_override(&db, ACCOUNT, "inbox", 5, 1, FlagKind::Seen).expect("override"),
+            Some(true)
+        );
     }
 
     #[test]

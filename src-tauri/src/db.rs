@@ -49,6 +49,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "message_flag_overrides",
         sql: MESSAGE_FLAG_OVERRIDES_SQL,
     },
+    Migration {
+        version: 8,
+        name: "unknown_pending_flag_state",
+        sql: UNKNOWN_PENDING_FLAG_STATE_SQL,
+    },
 ];
 
 const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
@@ -107,6 +112,53 @@ const MESSAGE_FLAG_OVERRIDES_SQL: &str = "
         CHECK (seen_override IN (0, 1));
     ALTER TABLE messages ADD COLUMN flagged_override INTEGER
         CHECK (flagged_override IN (0, 1));
+";
+
+const UNKNOWN_PENDING_FLAG_STATE_SQL: &str = "
+    DROP INDEX pending_operations_one_pending_flag;
+    DROP INDEX pending_operations_ready;
+    DROP INDEX pending_operations_target;
+    DROP TRIGGER pending_operation_target_immutable;
+    ALTER TABLE pending_operations RENAME TO pending_operations_v7;
+    CREATE TABLE pending_operations (
+        id TEXT PRIMARY KEY CHECK (length(id) = 36),
+        account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE RESTRICT,
+        target_folder_id TEXT NOT NULL,
+        target_uidvalidity INTEGER NOT NULL
+            CHECK (target_uidvalidity BETWEEN 1 AND 4294967295),
+        target_uid INTEGER NOT NULL CHECK (target_uid BETWEEN 1 AND 4294967295),
+        kind TEXT NOT NULL CHECK (kind IN ('set_seen', 'set_flagged')),
+        desired_state TEXT NOT NULL CHECK (desired_state IN ('0', '1')),
+        base_modseq INTEGER CHECK (base_modseq >= 0),
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'in_progress', 'blocked_uidvalidity',
+                              'blocked_conflict', 'blocked_unknown', 'completed')),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_retry_at INTEGER,
+        FOREIGN KEY (target_folder_id, account_id)
+            REFERENCES folders (id, account_id) ON DELETE RESTRICT
+    ) STRICT;
+    INSERT INTO pending_operations
+        (id, account_id, target_folder_id, target_uidvalidity, target_uid, kind,
+         desired_state, base_modseq, status, attempts, next_retry_at)
+    SELECT id, account_id, target_folder_id, target_uidvalidity, target_uid, kind,
+           desired_state, base_modseq, status, attempts, next_retry_at
+      FROM pending_operations_v7;
+    DROP TABLE pending_operations_v7;
+    CREATE INDEX pending_operations_ready
+        ON pending_operations (account_id, status, next_retry_at, id);
+    CREATE INDEX pending_operations_target
+        ON pending_operations
+            (account_id, target_folder_id, target_uidvalidity, target_uid, status);
+    CREATE UNIQUE INDEX pending_operations_one_pending_flag
+        ON pending_operations
+            (account_id, target_folder_id, target_uidvalidity, target_uid, kind)
+        WHERE status = 'pending';
+    CREATE TRIGGER pending_operation_target_immutable
+        BEFORE UPDATE OF id, account_id, target_folder_id, target_uidvalidity, target_uid ON pending_operations
+    BEGIN
+        SELECT RAISE(ABORT, 'pending operation target is immutable');
+    END;
 ";
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
@@ -426,7 +478,7 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 7);
+        assert_eq!(schema_version(&connection).expect("version"), 8);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
         assert!(table_exists(&connection, "sync_checkpoints"));
@@ -567,7 +619,7 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 7);
+        assert_eq!(schema_version(&reopened).expect("version"), 8);
     }
 
     fn migrated() -> Connection {
@@ -691,7 +743,7 @@ mod tests {
         let path = directory.0.join("mail.db");
         let connection = Connection::open(&path).expect("open");
         migrate(&connection, &MIGRATIONS[..6], Some(&path)).expect("v6");
-        migrate(&connection, MIGRATIONS, Some(&path)).expect("v7");
+        migrate(&connection, &MIGRATIONS[..7], Some(&path)).expect("v7");
         assert_eq!(schema_version(&connection).expect("version"), 7);
         let columns: i64 = connection
             .query_row(
@@ -713,6 +765,48 @@ mod tests {
             )
             .expect("backup columns");
         assert_eq!(backup_columns, 0);
+    }
+
+    #[test]
+    fn v8_upgrade_preserves_pending_operations_and_accepts_unknown_state() {
+        let directory = TemporaryDirectory::new("v7-to-v8");
+        let path = directory.0.join("mail.db");
+        let connection = Connection::open(&path).expect("open");
+        migrate(&connection, &MIGRATIONS[..7], Some(&path)).expect("v7");
+        add_account(&connection, ACCOUNT_A);
+        add_folder(&connection, "inbox", ACCOUNT_A, "INBOX");
+        add_message(&connection, ACCOUNT_A, "inbox", 5, 1).expect("message");
+        connection
+            .execute(
+                "INSERT INTO pending_operations
+                 (id, account_id, target_folder_id, target_uidvalidity, target_uid,
+                  kind, desired_state, base_modseq, status, attempts)
+                 VALUES ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', ?1, 'inbox',
+                         5, 1, 'set_seen', '1', 7, 'pending', 1)",
+                [ACCOUNT_A],
+            )
+            .expect("seed operation");
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v8");
+        assert_eq!(schema_version(&connection).expect("version"), 8);
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pending_operations WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("preserved operation");
+        assert_eq!(count, 1);
+        assert!(
+            connection
+                .execute(
+                    "UPDATE pending_operations SET status = 'blocked_unknown'
+                     WHERE id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'",
+                    [],
+                )
+                .is_ok()
+        );
+        let backup = Connection::open(backup_path(&path, 7, 8)).expect("open backup");
+        assert_eq!(schema_version(&backup).expect("backup version"), 7);
     }
 
     #[test]

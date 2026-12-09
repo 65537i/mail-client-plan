@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 16: ambiguous flag result の自動再送禁止
+
+- migration v8 は`pending_operations.status`へ`blocked_unknown`を追加し、既存operationを保持したままupgradeする。
+- `mark_pending_flag_operation_unknown`は`in_progress`だけを`blocked_unknown`へ遷移し、retry時刻を消す。未知accepted/lost-responseは推定や自動再送をせず、利用者へ判定を残す。
+- 検証(ローカル Windows ARM64): lib 40 passed(追加: v7→v8 migration、既存operation保全、unknown stateへの遷移、再評価で再送しない)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP response判定、UI、全OS CIは未実施。直前の retry slice full Run 48162168540は6環境すべてsuccess(コミット `ebee0ce`)。
+
 ### Phase 07 slice 15: flag operation の bounded exponential retry
 
 - `fail_pending_flag_operation` は`in_progress`の失敗を`pending`へ戻し、`next_retry_at`をattemptsに基づく指数backoffで設定する。初回1秒、以降倍増し上限300秒。負時刻・不正operation・非in_progress操作は拒否。
