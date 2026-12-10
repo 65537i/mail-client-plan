@@ -475,6 +475,9 @@ async function captureScenario(scenario) {
 
     console.log(`Windows audit ${scenario}: checkpoint=positive-control-start; UTC=${new Date().toISOString()}`);
     await runNodePositiveControl("exact-path audit");
+    // Procmon refreshes the native SysListView32 asynchronously after an event arrives.
+    // Give the capture UI a bounded 750 ms drain window before requiring a positive count.
+    await new Promise((resolve) => setTimeout(resolve, 750));
     await readCaptureListCount("after-positive-control", true);
     const alternateControl = spawn(
       "powershell.exe",
@@ -497,6 +500,7 @@ async function captureScenario(scenario) {
     }
     assert.equal(alternateControlResult.code, 0, "Alternate synthetic file-read diagnostic failed");
     console.log(`Windows audit ${scenario}: alternate-control read completed UTC=${new Date().toISOString()}`);
+    await new Promise((resolve) => setTimeout(resolve, 750));
     await readCaptureListCount("after-alternate-control", true);
     const excludedControl = spawn(
       process.execPath,
@@ -519,6 +523,7 @@ async function captureScenario(scenario) {
     }
     assert.equal(excludedControlResult.code, 0, "Synthetic filter negative control failed");
     console.log(`Windows audit ${scenario}: excluded-control read completed UTC=${new Date().toISOString()}`);
+    await new Promise((resolve) => setTimeout(resolve, 750));
     await readCaptureListCount("after-controls", true);
 
     command.send("start");
