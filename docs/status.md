@@ -6,8 +6,9 @@
 
 ### 2026-12-11 Windows Procmon capture refresh retry
 
-- Run 48592338839（commit `3adf5c8`）のWindows ARM64/x64 fullは、baseline positive control後に`PROC_MON_CAPTURE_LIST=items:0`となり失敗。failed job rerunでも同じgateで再失敗したため、回帰ではなくcapture UIのevent refresh lagの可能性を確認中。
-- 修正は`scripts/test-windows-file-access.mjs`のpositive/alternate/negative control完了後に750msのbounded refresh waitを追加。Node source contractの`node --check`とWindows trace test 14/14、fmt/diff check成功。実Procmon全Windows rerunで再確認する。
+- Run 48592338839（commit `3adf5c8`）のWindows ARM64/x64 fullは、baseline positive control後に`PROC_MON_CAPTURE_LIST=items:0`となり失敗。failed job rerunでも同じgateで再失敗した。
+- 修正は`scripts/test-windows-file-access.mjs`のpositive/alternate/negative control完了後に750msのbounded refresh waitを追加。Node source contractの`node --check`とWindows trace test 14/14、fmt/diff check成功。
+- 修正後のfull Run 48623156745（commit `41d07e1`）は6環境すべてsuccess。Windows ARM64/x64のrerun gateとcaptured-event positive controlも成功したため、少なくともこの環境・commitではrefresh lagが解消された。
 
 ### Phase 07 slice 17: startup で interrupted flag operation を再評価
 
