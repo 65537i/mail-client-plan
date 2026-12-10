@@ -454,6 +454,64 @@ pub fn fail_pending_flag_operation(
     Ok(retry_at)
 }
 
+pub fn ready_pending_flag_operations(
+    connection: &Connection,
+    now_milliseconds: i64,
+    limit: usize,
+) -> Result<Vec<PendingFlagOperation>, SyncError> {
+    if now_milliseconds < 0 || !(1..=500).contains(&limit) {
+        return Err(SyncError::InvalidOperation);
+    }
+    let mut statement = connection.prepare(
+        "SELECT id, account_id, target_folder_id, target_uidvalidity, target_uid,
+                kind, CAST(desired_state AS INTEGER), base_modseq, attempts
+         FROM pending_operations
+         WHERE status = 'pending'
+           AND (next_retry_at IS NULL OR next_retry_at <= ?1)
+         ORDER BY account_id, next_retry_at IS NOT NULL, next_retry_at, id
+         LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![now_milliseconds, i64::try_from(limit).unwrap_or(i64::MAX)],
+        |row| {
+            let kind: String = row.get(5)?;
+            Ok(PendingFlagOperation {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                uidvalidity: u32::try_from(row.get::<_, i64>(3)?).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        3,
+                        "target_uidvalidity".to_owned(),
+                        rusqlite::types::Type::Integer,
+                    )
+                })?,
+                uid: u32::try_from(row.get::<_, i64>(4)?).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        4,
+                        "target_uid".to_owned(),
+                        rusqlite::types::Type::Integer,
+                    )
+                })?,
+                kind: if kind == "set_seen" {
+                    FlagKind::Seen
+                } else if kind == "set_flagged" {
+                    FlagKind::Flagged
+                } else {
+                    return Err(rusqlite::Error::InvalidQuery);
+                },
+                desired_state: row.get::<_, i64>(6)? == 1,
+                base_modseq: row.get(7)?,
+                attempts: row.get(8)?,
+            })
+        },
+    )?;
+    let mut operations = Vec::new();
+    for operation in rows {
+        operations.push(operation?);
+    }
+    Ok(operations)
+}
+
 pub fn mark_pending_flag_operation_unknown(
     connection: &mut Connection,
     operation_id: &str,
@@ -973,6 +1031,54 @@ mod tests {
         assert_eq!(second_retry, 22_000);
         assert_eq!(retry_delay_milliseconds(1), 1_000);
         assert_eq!(retry_delay_milliseconds(100), 300_000);
+    }
+
+    #[test]
+    fn ready_retry_worker_returns_due_operations_only_and_caps_results() {
+        let mut db = store();
+        run(
+            &mut db,
+            0,
+            5,
+            2,
+            1,
+            ScanState::Complete,
+            &[message(1, "対象メール", "[]")],
+        )
+        .expect("message");
+        let operation = flag_operation(
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            ACCOUNT,
+            "inbox",
+            5,
+            1,
+        );
+        let id = queue_flag_operation(&mut db, &operation).expect("queue");
+        let ready = ready_pending_flag_operations(&db, 10_000, 100).expect("ready");
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, id);
+
+        begin_pending_flag_operation(&mut db, &id).expect("begin");
+        fail_pending_flag_operation(&mut db, &id, 10_000).expect("schedule");
+        assert!(
+            ready_pending_flag_operations(&db, 10_999, 100)
+                .expect("before retry")
+                .is_empty()
+        );
+        assert_eq!(
+            ready_pending_flag_operations(&db, 11_000, 100)
+                .expect("at retry")
+                .len(),
+            1
+        );
+        assert!(matches!(
+            ready_pending_flag_operations(&db, 10_000, 0),
+            Err(SyncError::InvalidOperation)
+        ));
+        assert!(matches!(
+            ready_pending_flag_operations(&db, -1, 100),
+            Err(SyncError::InvalidOperation)
+        ));
     }
 
     #[test]

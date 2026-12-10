@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 18: retry worker の due-operation選択
+
+- `ready_pending_flag_operations` は`pending`かつ`next_retry_at`がNULLまたは現在時刻以前のoperationだけをaccount別に最大500件返す。blocked UIDVALIDITY/modseq/unknown、in_progress、completed、未来retryは除外する。
+- 検証(ローカル Windows ARM64): lib 42 passed(追加: due時刻前後と0件/負時刻/上限検証)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP retry worker、サーバSTORE、unknown UIは未実装。
+
 ### 2026-12-11 Windows Procmon capture refresh retry
 
 - Run 48592338839（commit `3adf5c8`）のWindows ARM64/x64 fullは、baseline positive control後に`PROC_MON_CAPTURE_LIST=items:0`となり失敗。failed job rerunでも同じgateで再失敗した。
