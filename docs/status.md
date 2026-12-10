@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 19: sync batch metadata の境界検証
+
+- `validate_synced_message` はUID=0、負のinternal_date、u64→i64不可能なmodseqを拒否。`apply_batch`は1001件以上のbatchと不正メタデータをstorage更新前に拒否し、実IMAP adapterへ固定上限を提供する。
+- 検証(ローカル Windows ARM64): lib 43 passed(追加: UID/日時/modseq/oversize)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP parser・envelope JSONの検証・UIは未実装。
+
 ### Phase 07 slice 18: retry worker の due-operation選択
 
 - `ready_pending_flag_operations` は`pending`かつ`next_retry_at`がNULLまたは現在時刻以前のoperationだけをaccount別に最大500件返す。blocked UIDVALIDITY/modseq/unknown、in_progress、completed、未来retryは除外する。

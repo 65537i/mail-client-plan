@@ -18,6 +18,18 @@ pub struct SyncedMessage<'a> {
     pub sender: &'a str,
 }
 
+pub fn validate_synced_message(message: &SyncedMessage<'_>) -> Result<(), SyncError> {
+    if message.uid == 0 || message.internal_date.is_some_and(|value| value < 0) {
+        return Err(SyncError::InvalidOperation);
+    }
+    if let Some(modseq) = message.modseq
+        && i64::try_from(modseq).is_err()
+    {
+        return Err(SyncError::InvalidCheckpoint);
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct BatchOutcome {
     /// Epoch the caller must use for the next batch of this folder.
@@ -556,6 +568,12 @@ pub fn apply_batch(
         committed_uid: checkpoint_uid,
         scan_state,
     } = context;
+    if batch.len() > 1_000 {
+        return Err(SyncError::InvalidOperation);
+    }
+    for message in batch {
+        validate_synced_message(message)?;
+    }
     if !(1..=4_294_967_296).contains(uidnext)
         || u64::from(*checkpoint_uid) >= *uidnext
         || batch.iter().any(|message| message.uid > *checkpoint_uid)
@@ -991,6 +1009,90 @@ mod tests {
         let replay = begin_pending_flag_operation(&mut db, &id).expect("retry after recovery");
         assert_eq!(replay.attempts, 2);
         assert!(replay.desired_state);
+    }
+
+    #[test]
+    fn batch_adapter_rejects_invalid_uid_negative_date_modseq_and_oversize_batch() {
+        let mut db = store();
+        let invalid = [
+            SyncedMessage {
+                uid: 0,
+                internal_date: Some(1),
+                flags: "[]",
+                modseq: None,
+                envelope: "{}",
+                subject: "件名",
+                sender: "sender@example.test",
+            },
+            SyncedMessage {
+                uid: 1,
+                internal_date: Some(-1),
+                flags: "[]",
+                modseq: None,
+                envelope: "{}",
+                subject: "件名",
+                sender: "sender@example.test",
+            },
+        ];
+        assert!(matches!(
+            apply_batch(
+                &mut db,
+                &BatchContext {
+                    account_id: ACCOUNT,
+                    folder_id: "inbox",
+                    expected_epoch: 0,
+                    uidvalidity: 5,
+                    uidnext: 2,
+                    committed_uid: 1,
+                    scan_state: ScanState::Complete,
+                },
+                &invalid[..1],
+            ),
+            Err(SyncError::InvalidOperation)
+        ));
+        assert!(matches!(
+            apply_batch(
+                &mut db,
+                &BatchContext {
+                    account_id: ACCOUNT,
+                    folder_id: "inbox",
+                    expected_epoch: 0,
+                    uidvalidity: 5,
+                    uidnext: 2,
+                    committed_uid: 1,
+                    scan_state: ScanState::Complete,
+                },
+                &invalid[1..],
+            ),
+            Err(SyncError::InvalidOperation)
+        ));
+        let oversized: Vec<SyncedMessage<'_>> = (0..1001)
+            .map(|index| SyncedMessage {
+                uid: u32::try_from(index + 1).unwrap(),
+                internal_date: None,
+                flags: "[]",
+                modseq: None,
+                envelope: "{}",
+                subject: "件名",
+                sender: "sender@example.test",
+            })
+            .collect();
+        assert!(matches!(
+            apply_batch(
+                &mut db,
+                &BatchContext {
+                    account_id: ACCOUNT,
+                    folder_id: "inbox",
+                    expected_epoch: 0,
+                    uidvalidity: 5,
+                    uidnext: 2_000,
+                    committed_uid: 1_000,
+                    scan_state: ScanState::Complete,
+                },
+                &oversized,
+            ),
+            Err(SyncError::InvalidOperation)
+        ));
     }
 
     #[test]
