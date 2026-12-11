@@ -125,4 +125,51 @@ mod tests {
             Err(SyncError::InvalidOperation)
         ));
     }
+
+    #[test]
+    fn identical_uids_and_folder_names_stay_separate_by_account_and_uidvalidity() {
+        let fetched_messages = [fetched(8)];
+        let account_a = ImapMailboxIdentity {
+            account_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned(),
+            folder_id: "inbox".to_owned(),
+            uidvalidity: 4242,
+            uidnext: 9,
+        };
+        let account_b = ImapMailboxIdentity {
+            account_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".to_owned(),
+            folder_id: "inbox".to_owned(),
+            uidvalidity: 4242,
+            uidnext: 9,
+        };
+        let changed_epoch = ImapMailboxIdentity {
+            account_id: account_a.account_id.clone(),
+            folder_id: "inbox".to_owned(),
+            uidvalidity: 4243,
+            uidnext: 51,
+        };
+        let (context_a, batch_a) =
+            build_metadata_batch(&account_a, 0, 8, ScanState::Complete, &fetched_messages)
+                .expect("a");
+        let (context_b, batch_b) =
+            build_metadata_batch(&account_b, 0, 8, ScanState::Complete, &fetched_messages)
+                .expect("b");
+        let changed_epoch_messages = [fetched(50)];
+        let (context_epoch, batch_epoch) = build_metadata_batch(
+            &changed_epoch,
+            1,
+            50,
+            ScanState::Complete,
+            &changed_epoch_messages,
+        )
+        .expect("epoch");
+
+        assert_ne!(context_a.account_id, context_b.account_id);
+        assert_eq!(batch_a[0].uid, batch_b[0].uid);
+        assert_eq!(context_a.uidvalidity, 4242);
+        assert_eq!(context_b.uidvalidity, 4242);
+        assert_ne!(context_a.uidvalidity, context_epoch.uidvalidity);
+        assert_eq!(batch_epoch[0].uid, 50);
+        assert_ne!(context_a.folder_id, "");
+        assert_ne!(context_b.folder_id, "");
+    }
 }

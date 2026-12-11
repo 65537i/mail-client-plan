@@ -7,7 +7,7 @@
 ### Phase 07 slice 20: IMAP identity アダプター境界
 
 - `imap_adapter` はaccount/folder/UIDVALIDITYを`ImapMailboxIdentity`で固定し、fetched UIDのinternal date・flags・modseq・envelope・subject・senderを`SyncedMessage` batchへ付加する。UID=0、UID>committed UID、負日時、modseq範囲外、1001件超を拒否し、network/credential処理は含めない。
-- 既存IMAP candidateは別moduleのまま、candidate出力に製品identityを付与する境界をテスト。2件のlib testを含むlib 45 passed、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP protocol接続・mailbox列挙・fetch adapter・UIは未実装。
+- 既存IMAP candidateは別moduleのまま、candidate出力に製品identityを付与する境界をテスト。account/folder同名かつUID同値でもaccount・UIDVALIDITYで分離されるtestを追加し、lib 46 passed、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP protocol接続・mailbox列挙・fetch adapter・UIは未実装。
 
 ### Phase 07 slice 19: sync batch metadata の境界検証
 
