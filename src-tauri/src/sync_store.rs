@@ -18,6 +18,14 @@ pub struct SyncedMessage<'a> {
     pub sender: &'a str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImapMailboxIdentity {
+    pub account_id: String,
+    pub folder_id: String,
+    pub uidvalidity: u32,
+    pub uidnext: u32,
+}
+
 pub fn validate_synced_message(message: &SyncedMessage<'_>) -> Result<(), SyncError> {
     if message.uid == 0 || message.internal_date.is_some_and(|value| value < 0) {
         return Err(SyncError::InvalidOperation);

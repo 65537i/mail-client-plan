@@ -78,7 +78,7 @@ IMAP候補はasync-imap等。ただし名称だけで採用しない。Phase 00�
 
 ## 5. 保存モデル
 
-UIDはメールボックス内でのみ有効。Message-IDは欠落・重複するため主キーにしない。
+UIDはメールボックス内でのみ有効。Message-IDは欠落・重複するため主キーにしない。IMAP fetch adapterはaccount/folder/UIDVALIDITYとUIDを同一identityとして付与し、UID=0・負日時・範囲外modseq・batch上限超を拒否する。
 
 | テーブル | 主な列と制約 |
 |---|---|
