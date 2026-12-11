@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### 2026-12-12 Windows ARM64 native Save control stabilization
+
+- Run 48793768862（commit `845d09d`）でWindows ARM64のみ、native Save dialogの`ReadNativeSaveControls`が`edits != 1 || saves != 1`で2回re-run失敗。x64/Ubuntu/macOSはsuccess。
+- `tests/security/windows-filter-export.test.ps1`はread-only native control scanの前に、唯一性が成立するまで最大2秒・25ms間隔でbounded retryするよう変更。fixed edit/save labels、role、modal owner、enabled/visible、same-process identityは維持し、labelを広げたりgateを緩めない。
+- `tests/security/windows-audit-canary.test.mjs` 20/20 success。PowerShellをNode testへ誤入力した単純な検査試行はNode unknown-extensionとして失敗したため、実PowerShell試験はWindows CIで再確認する。
+
 ### Phase 07 slice 20: IMAP identity アダプター境界
 
 - `imap_adapter` はaccount/folder/UIDVALIDITYを`ImapMailboxIdentity`で固定し、fetched UIDのinternal date・flags・modseq・envelope・subject・senderを`SyncedMessage` batchへ付加する。UID=0、UID>committed UID、負日時、modseq範囲外、1001件超を拒否し、network/credential処理は含めない。

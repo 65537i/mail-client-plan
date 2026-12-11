@@ -1169,7 +1169,18 @@ try {
     Start-Sleep -Milliseconds 25
   } while ([DateTime]::UtcNow -lt $deadline)
   if ($saveFixture.Dialog -eq [IntPtr]::Zero) { throw "Synthetic save dialog did not appear" }
-  $saveNative = [ProcmonNativeMenu]::ReadNativeSaveControls($saveFixture.Dialog, $saveFixture.Main, $PID)
+  $saveNative = $null
+  $saveControlDeadline = [DateTime]::UtcNow.AddSeconds(2)
+  do {
+    try {
+      $saveNative = [ProcmonNativeMenu]::ReadNativeSaveControls($saveFixture.Dialog, $saveFixture.Main, $PID)
+      break
+    } catch [System.Management.Automation.MethodInvocationException] {
+      if ($_.Exception.InnerException -isnot [InvalidOperationException]) { throw }
+      Start-Sleep -Milliseconds 25
+    }
+  } while ([DateTime]::UtcNow -lt $saveControlDeadline)
+  if ($null -eq $saveNative) { throw "Native save controls did not become uniquely identifiable" }
   $wrongOwnerRejected = $false
   try {
     [ProcmonNativeMenu]::ReadNativeSaveControls($saveFixture.Dialog, $saveFixture.Main, 0) | Out-Null
