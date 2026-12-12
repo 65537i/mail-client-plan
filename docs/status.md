@@ -8,7 +8,7 @@
 
 - Run 48793768862（commit `845d09d`）でWindows ARM64のみ、native Save dialogの`ReadNativeSaveControls`が`edits != 1 || saves != 1`で2回re-run失敗。x64/Ubuntu/macOSはsuccess。
 - `tests/security/windows-filter-export.test.ps1`はread-only native control scanの前に、唯一性が成立するまで最大2秒・25ms間隔でbounded retryするよう変更。fixed edit/save labels、role、modal owner、enabled/visible、same-process identityは維持し、labelを広げたりgateを緩めない。
-- `tests/security/windows-audit-canary.test.mjs` 20/20 success。PowerShellをNode testへ誤入力した単純な検査試行はNode unknown-extensionとして失敗したため、実PowerShell試験はWindows CIで再確認する。
+- `tests/security/windows-audit-canary.test.mjs` 20/20 success。修正後のRun 48856777322ではARM64 native Save fixtureが成功し、x64は既知のWAL readiness marker malformationで一度失敗した後、failed job rerunで成功した。全6環境の最終rerunはsuccess。
 
 ### Phase 07 slice 20: IMAP identity アダプター境界
 
