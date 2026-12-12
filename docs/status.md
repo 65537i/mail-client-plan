@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 21: IMAP metadata JSON/size validation
+
+- `imap_adapter` はflagsを文字列配列、envelopeをJSON objectとして検証し、不正JSON・型・サイズを拒否する。flags 65,536 bytes/256要素、envelope 1MiB、subject 64KiB、sender 16KiBを上限。
+- 検証(ローカル Windows ARM64): lib 47 passed(追加: invalid flags/envelope JSON・oversized subject)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP候補からの値解析・実server・UIは未実装。
+
 ### 2026-12-12 Windows ARM64 native Save control stabilization
 
 - Run 48793768862（commit `845d09d`）でWindows ARM64のみ、native Save dialogの`ReadNativeSaveControls`が`edits != 1 || saves != 1`で2回re-run失敗。x64/Ubuntu/macOSはsuccess。

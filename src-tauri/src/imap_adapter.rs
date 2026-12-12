@@ -2,6 +2,7 @@
 //! This module deliberately contains no network code or credential handling.
 
 use crate::sync_store::{BatchContext, ImapMailboxIdentity, ScanState, SyncError, SyncedMessage};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImapFetchedUid {
@@ -35,7 +36,25 @@ pub fn build_metadata_batch<'a>(
         if message.uid == 0
             || message.uid > committed_uid
             || message.internal_date.is_some_and(|value| value < 0)
+            || message.flags.len() > 65_536
+            || message.envelope.len() > 1_048_576
+            || message.subject.len() > 65_536
+            || message.sender.len() > 16_384
         {
+            return Err(SyncError::InvalidOperation);
+        }
+        let flags: Value =
+            serde_json::from_str(&message.flags).map_err(|_| SyncError::InvalidOperation)?;
+        if !flags.is_array()
+            || flags.as_array().is_some_and(|values| {
+                values.len() > 256 || values.iter().any(|value| !value.is_string())
+            })
+        {
+            return Err(SyncError::InvalidOperation);
+        }
+        let envelope: Value =
+            serde_json::from_str(&message.envelope).map_err(|_| SyncError::InvalidOperation)?;
+        if !envelope.is_object() {
             return Err(SyncError::InvalidOperation);
         }
         if let Some(modseq) = message.modseq
@@ -122,6 +141,48 @@ mod tests {
         }];
         assert!(matches!(
             build_metadata_batch(&identity, 0, 8, ScanState::Complete, &negative_date),
+            Err(SyncError::InvalidOperation)
+        ));
+    }
+
+    #[test]
+    fn adapter_rejects_invalid_json_and_oversized_metadata() {
+        let identity = ImapMailboxIdentity {
+            account_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned(),
+            folder_id: "inbox".to_owned(),
+            uidvalidity: 4242,
+            uidnext: 9,
+        };
+        let invalid_flags = [ImapFetchedUid {
+            flags: "[1]".to_owned(),
+            ..fetched(8)
+        }];
+        assert!(matches!(
+            build_metadata_batch(&identity, 0, 8, ScanState::Complete, &invalid_flags),
+            Err(SyncError::InvalidOperation)
+        ));
+        let invalid_envelope = [ImapFetchedUid {
+            envelope: "[]".to_owned(),
+            ..fetched(8)
+        }];
+        assert!(matches!(
+            build_metadata_batch(&identity, 0, 8, ScanState::Complete, &invalid_envelope),
+            Err(SyncError::InvalidOperation)
+        ));
+        let malformed_json = [ImapFetchedUid {
+            envelope: "{".to_owned(),
+            ..fetched(8)
+        }];
+        assert!(matches!(
+            build_metadata_batch(&identity, 0, 8, ScanState::Complete, &malformed_json),
+            Err(SyncError::InvalidOperation)
+        ));
+        let oversized = [ImapFetchedUid {
+            subject: "x".repeat(65_537),
+            ..fetched(8)
+        }];
+        assert!(matches!(
+            build_metadata_batch(&identity, 0, 8, ScanState::Complete, &oversized),
             Err(SyncError::InvalidOperation)
         ));
     }
