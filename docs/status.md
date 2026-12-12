@@ -9,6 +9,11 @@
 - `imap_adapter` はflagsを文字列配列、envelopeをJSON objectとして検証し、不正JSON・型・サイズを拒否する。flags 65,536 bytes/256要素、envelope 1MiB、subject 64KiB、sender 16KiBを上限。
 - 検証(ローカル Windows ARM64): lib 47 passed(追加: invalid flags/envelope JSON・oversized subject)、検索PoC 34 passed / 1 ignored、clippy `-D warnings`、fmt、`git diff --check` OK。実IMAP候補からの値解析・実server・UIは未実装。
 
+### 2026-12-12 macOS Intel metadata-validation CI
+
+- Run 48976397312でmacOS Intelがテスト開始前後にcancelled。5/6環境は成功し、macOS Intelは同runのrerunでもcancelled。新規single-target Run 49021744895もbuild matrixへ進まずcancelled。
+- これらはテスト assertion/compile failureの証拠ではなく、macOS Intel runner/job cancellationとして記録する。commit `3223755`のmacOS Intel検証は未完了で、実行失敗をsuccessに読み替えない。
+
 ### 2026-12-12 Windows ARM64 native Save control stabilization
 
 - Run 48793768862（commit `845d09d`）でWindows ARM64のみ、native Save dialogの`ReadNativeSaveControls`が`edits != 1 || saves != 1`で2回re-run失敗。x64/Ubuntu/macOSはsuccess。
