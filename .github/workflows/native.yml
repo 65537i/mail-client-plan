@@ -37,7 +37,7 @@ permissions:
 
 concurrency:
   group: native-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.target || 'auto' }}-${{ inputs.mode || 'auto' }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   plan:

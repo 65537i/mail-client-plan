@@ -107,3 +107,14 @@ test("native CI: workflow choices match planner targets and use the selected run
   assert.match(workflow, /runs-on: \$\{\{ matrix\.runner \}\}/);
   assert.doesNotMatch(workflow, /macos-14/);
 });
+
+test("native CI: dispatch runs are not cancelled by a newer same-branch run", async () => {
+  const workflow = (await readFile(
+    new URL("../../.github/workflows/native.yml", import.meta.url),
+    "utf8",
+  )).replaceAll("\r\n", "\n");
+  assert.match(
+    workflow,
+    /concurrency:\n  group: native-\$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}-\$\{\{ github\.event_name \}\}-\$\{\{ inputs\.target \|\| 'auto' \}\}-\$\{\{ inputs\.mode \|\| 'auto' \}\}\n  cancel-in-progress: false/,
+  );
+});

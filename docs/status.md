@@ -13,6 +13,7 @@
 
 - Run 48976397312でmacOS Intelがテスト開始前後にcancelled。5/6環境は成功し、macOS Intelは同runのrerunでもcancelled。新規single-target Run 49021744895もbuild matrixへ進まずcancelled。
 - これらはテスト assertion/compile failureの証拠ではなく、macOS Intel runner/job cancellationとして記録する。commit `3223755`のmacOS Intel検証は未完了で、実行失敗をsuccessに読み替えない。
+- 再発防止としてnative workflowのconcurrencyを`cancel-in-progress: false`へ変更し、新しいmanual dispatchが同branchの実行中CIをキャンセルしない契約testを追加。macOS Intel targetへの新規検証はこの修正後に再dispatchする。
 
 ### 2026-12-12 Windows ARM64 native Save control stabilization
 
