@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 22: IMAP candidate metadata の製品sync store投入
+
+- `imap-poc` featureは`search`を含むようになり、candidate buildから`imap_adapter`/`sync_store`/`db`の製品moduleへ到達可能。
+- `apply_metadata_batch`はcandidate相当のUID・UIDVALIDITY・fetched metadataを検証し、in-memory製品DBへ1トランザクションで投入する。試験ではUID 8 / UIDVALIDITY 4242が`messages`へ保存されることを確認。
+- 検証(Windows ARM64 native + LLVM): lib 48 passed(追加: candidate metadata→製品DB投入)、既存imap candidate suite 55 passed、fmt、clippy `-D warnings`成功。実networkサーバ・product account登録・mailbox列挙・UIは未実装。
+
 ### Phase 07 slice 21: IMAP metadata JSON/size validation
 
 - `imap_adapter` はflagsを文字列配列、envelopeをJSON objectとして検証し、不正JSON・型・サイズを拒否する。flags 65,536 bytes/256要素、envelope 1MiB、subject 64KiB、sender 16KiBを上限。

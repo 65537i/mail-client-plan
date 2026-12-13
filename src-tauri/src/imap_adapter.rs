@@ -1,7 +1,11 @@
 //! Account/folder/UIDVALIDITY attachment for IMAP metadata batches.
 //! This module deliberately contains no network code or credential handling.
 
-use crate::sync_store::{BatchContext, ImapMailboxIdentity, ScanState, SyncError, SyncedMessage};
+use crate::sync_store::{
+    BatchContext, BatchOutcome, ImapMailboxIdentity, ScanState, SyncError, SyncedMessage,
+    apply_batch,
+};
+use rusqlite::Connection;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +88,19 @@ pub fn build_metadata_batch<'a>(
         },
         batch,
     ))
+}
+
+pub fn apply_metadata_batch(
+    connection: &mut Connection,
+    identity: &ImapMailboxIdentity,
+    expected_epoch: i64,
+    committed_uid: u32,
+    scan_state: ScanState,
+    fetched: &[ImapFetchedUid],
+) -> Result<BatchOutcome, SyncError> {
+    let (context, batch) =
+        build_metadata_batch(identity, expected_epoch, committed_uid, scan_state, fetched)?;
+    apply_batch(connection, &context, &batch)
 }
 
 #[cfg(test)]
@@ -232,5 +249,58 @@ mod tests {
         assert_eq!(batch_epoch[0].uid, 50);
         assert_ne!(context_a.folder_id, "");
         assert_ne!(context_b.folder_id, "");
+    }
+
+    #[test]
+    fn candidate_metadata_batch_is_persisted_with_account_folder_and_uidvalidity() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        crate::db::configure_connection(&connection).expect("configure");
+        crate::db::migrate(&connection, crate::db::MIGRATIONS, None).expect("migrate");
+        connection
+            .execute(
+                "INSERT INTO accounts
+                 (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                 VALUES (?1, 'candidate', '{}', 'user', 'password', 'ref', 'active')",
+                ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO folders
+                 (id, account_id, server_name_raw, display_name, uidvalidity, uidnext)
+                 VALUES ('inbox', ?1, 'INBOX', 'INBOX', NULL, 9)",
+                ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+            )
+            .expect("folder");
+        let identity = ImapMailboxIdentity {
+            account_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned(),
+            folder_id: "inbox".to_owned(),
+            uidvalidity: 4242,
+            uidnext: 9,
+        };
+        let fetched = [fetched(8)];
+        let outcome = apply_metadata_batch(
+            &mut connection,
+            &identity,
+            0,
+            8,
+            ScanState::Complete,
+            &fetched,
+        )
+        .expect("persist candidate metadata");
+        assert!(!outcome.reset);
+        assert_eq!(outcome.stored, 1);
+        let row: (i64, i64, String, String) = connection
+            .query_row(
+                "SELECT uidvalidity, uid, sender, envelope
+                 FROM messages WHERE account_id = ?1",
+                ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("stored message");
+        assert_eq!(
+            row,
+            (4242, 8, "sender@example.test".to_owned(), "{}".to_owned())
+        );
     }
 }
