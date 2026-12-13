@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 25: candidate UID set の重複/範囲検証
+
+- `validate_fetched_uid_set`はcandidate UID setを重複・UID=0・負日時・modseq範囲外・上限超で検証し、検証済みvectorを返す。上限は1〜1000件。
+- 検証(Windows ARM64 native + LLVM): lib 51 passed(追加: UID重複/zero/oversized set)、fmt、clippy `-D warnings`成功。IMAP candidate suiteは55 passed。
+
 ### Phase 07 slice 24: UIDVALIDITY reset のsync epoch判定
 
 - `prepare_mailbox_sync_identity`はserver_nameからfolderを解決し、stored UIDVALIDITYとの一致/変更を判定する。同じUIDVALIDITYならcurrent sync_epoch、変更ならepoch+1を返す。

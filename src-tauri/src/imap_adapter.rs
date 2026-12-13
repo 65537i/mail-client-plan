@@ -19,6 +19,35 @@ pub struct ImapFetchedUid {
     pub sender: String,
 }
 
+pub fn validate_fetched_uid_set(
+    uids: &[ImapFetchedUid],
+    limit: usize,
+) -> Result<Vec<ImapFetchedUid>, SyncError> {
+    if !(1..=1_000).contains(&limit) {
+        return Err(SyncError::InvalidOperation);
+    }
+    if uids.len() > limit {
+        return Err(SyncError::InvalidOperation);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(uids.len());
+    let mut validated = Vec::with_capacity(uids.len());
+    for message in uids {
+        if message.uid == 0
+            || !seen.insert(message.uid)
+            || message.internal_date.is_some_and(|value| value < 0)
+        {
+            return Err(SyncError::InvalidOperation);
+        }
+        if let Some(modseq) = message.modseq
+            && i64::try_from(modseq).is_err()
+        {
+            return Err(SyncError::InvalidCheckpoint);
+        }
+        validated.push(message.clone());
+    }
+    Ok(validated)
+}
+
 pub fn build_metadata_batch<'a>(
     identity: &'a ImapMailboxIdentity,
     expected_epoch: i64,
@@ -486,5 +515,28 @@ mod tests {
         .expect("changed epoch");
         assert!(changed.uidvalidity_changed);
         assert_eq!(changed.next_epoch, 4);
+    }
+
+    #[test]
+    fn candidate_uid_sets_reject_duplicate_zero_and_oversized_sets() {
+        let one = fetched(8);
+        assert_eq!(
+            validate_fetched_uid_set(std::slice::from_ref(&one), 100).expect("valid"),
+            vec![one.clone()]
+        );
+        assert!(matches!(
+            validate_fetched_uid_set(&[one.clone(), one], 100),
+            Err(SyncError::InvalidOperation)
+        ));
+        let zero = fetched(0);
+        assert!(matches!(
+            validate_fetched_uid_set(&[zero], 100),
+            Err(SyncError::InvalidOperation)
+        ));
+        let oversized: Vec<ImapFetchedUid> = (1..=101).map(fetched).collect();
+        assert!(matches!(
+            validate_fetched_uid_set(&oversized, 100),
+            Err(SyncError::InvalidOperation)
+        ));
     }
 }
