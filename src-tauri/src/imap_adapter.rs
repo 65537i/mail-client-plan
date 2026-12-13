@@ -5,7 +5,7 @@ use crate::sync_store::{
     BatchContext, BatchOutcome, ImapMailboxIdentity, ScanState, SyncError, SyncedMessage,
     apply_batch,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +101,37 @@ pub fn apply_metadata_batch(
     let (context, batch) =
         build_metadata_batch(identity, expected_epoch, committed_uid, scan_state, fetched)?;
     apply_batch(connection, &context, &batch)
+}
+
+pub fn resolve_mailbox_identity(
+    connection: &Connection,
+    account_id: &str,
+    server_name_raw: &str,
+    uidvalidity: u32,
+    uidnext: u32,
+) -> Result<ImapMailboxIdentity, SyncError> {
+    if account_id.is_empty() || server_name_raw.is_empty() || uidvalidity == 0 || uidnext == 0 {
+        return Err(SyncError::InvalidOperation);
+    }
+    let row: Option<(String, Option<i64>, Option<i64>)> = connection
+        .query_row(
+            "SELECT id, uidvalidity, uidnext
+             FROM folders
+             WHERE account_id = ?1 AND server_name_raw = ?2",
+            params![account_id, server_name_raw],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(SyncError::Sqlite)?;
+    let (folder_id, stored_uidvalidity, stored_uidnext) = row.ok_or(SyncError::UnknownFolder)?;
+    let _ = stored_uidvalidity;
+    let _ = stored_uidnext;
+    Ok(ImapMailboxIdentity {
+        account_id: account_id.to_owned(),
+        folder_id,
+        uidvalidity,
+        uidnext,
+    })
 }
 
 #[cfg(test)]
@@ -302,5 +333,64 @@ mod tests {
             row,
             (4242, 8, "sender@example.test".to_owned(), "{}".to_owned())
         );
+    }
+
+    #[test]
+    fn mailbox_identity_resolves_account_scoped_server_name() {
+        let connection = Connection::open_in_memory().expect("open");
+        crate::db::configure_connection(&connection).expect("configure");
+        crate::db::migrate(&connection, crate::db::MIGRATIONS, None).expect("migrate");
+        connection
+            .execute(
+                "INSERT INTO accounts
+                 (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                 VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'a', '{}', 'u',
+                         'password', 'r', 'active'),
+                        ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'b', '{}', 'u',
+                         'password', 'r', 'active')",
+                [],
+            )
+            .expect("accounts");
+        connection
+            .execute(
+                "INSERT INTO folders
+                 (id, account_id, server_name_raw, display_name, uidvalidity, uidnext)
+                 VALUES ('inbox-a', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+                         'INBOX', 'INBOX', 4242, 9),
+                        ('inbox-b', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+                         'INBOX', 'INBOX', 4242, 9)",
+                [],
+            )
+            .expect("folders");
+        let a = resolve_mailbox_identity(
+            &connection,
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "INBOX",
+            4242,
+            9,
+        )
+        .expect("a");
+        let b = resolve_mailbox_identity(
+            &connection,
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "INBOX",
+            4242,
+            9,
+        )
+        .expect("b");
+        assert_eq!(
+            (a.folder_id.as_str(), b.folder_id.as_str()),
+            ("inbox-a", "inbox-b")
+        );
+        assert!(matches!(
+            resolve_mailbox_identity(
+                &connection,
+                "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "INBOX",
+                4242,
+                9,
+            ),
+            Err(SyncError::UnknownFolder)
+        ));
     }
 }

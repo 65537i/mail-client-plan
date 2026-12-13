@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 23: account-scoped mailbox identity resolution
+
+- `resolve_mailbox_identity`はaccount + server_name_rawからfolder idを解決し、候補のUIDVALIDITY/UIDNEXTを同一identityへ付与する。同名INBOXを別accountで持つ場合はfolder idが分離される。未知account/folderは`UnknownFolder`。
+- 検証(Windows ARM64 native + LLVM): lib 49 passed(追加: account別server_name resolution)、既存IMAP candidate suite 55 passed、clippy `-D warnings`、fmt成功。
+
 ### Phase 07 slice 22: IMAP candidate metadata の製品sync store投入
 
 - `imap-poc` featureは`search`を含むようになり、candidate buildから`imap_adapter`/`sync_store`/`db`の製品moduleへ到達可能。
