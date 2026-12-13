@@ -15,6 +15,7 @@
 - これらはテスト assertion/compile failureの証拠ではなく、macOS Intel runner/job cancellationとして記録する。commit `3223755`のmacOS Intel検証は未完了で、実行失敗をsuccessに読み替えない。
 - 再発防止としてnative workflowのconcurrencyを`cancel-in-progress: false`へ変更し、新しいmanual dispatchが同branchの実行中CIをキャンセルしない契約testを追加。macOS Intel targetへの新規検証はこの修正後に再dispatchする。
 - 修正後のmacOS Intel単独full Run 49035949024（commit `54f024e`）はplan/buildを含めsuccess。commit `3223755`のmetadata-validation実行はこのguardを経由しないrunだったが、最新guard commitではmacOS Intel runnerが利用可能であることを確認した。完全な6環境同一commit evidenceは次の全環境runで確認する。
+- 同一commit `9a8a821`の全環境full Run 49064146489は6環境すべてsuccess。Windows/Linux/macOS、x64/ARM64を含むcross-OS evidenceが揃った。
 
 ### 2026-12-12 Windows ARM64 native Save control stabilization
 
