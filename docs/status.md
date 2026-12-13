@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 24: UIDVALIDITY reset のsync epoch判定
+
+- `prepare_mailbox_sync_identity`はserver_nameからfolderを解決し、stored UIDVALIDITYとの一致/変更を判定する。同じUIDVALIDITYならcurrent sync_epoch、変更ならepoch+1を返す。
+- 検証(Windows ARM64 native + LLVM): lib 50 passed(追加: same epoch / reset epoch)、既存IMAP candidate suite 55 passed、clippy `-D warnings`、fmt成功。実server応答からのUIDVALIDITY取得・session接続は未実装。
+
 ### Phase 07 slice 23: account-scoped mailbox identity resolution
 
 - `resolve_mailbox_identity`はaccount + server_name_rawからfolder idを解決し、候補のUIDVALIDITY/UIDNEXTを同一identityへ付与する。同名INBOXを別accountで持つ場合はfolder idが分離される。未知account/folderは`UnknownFolder`。

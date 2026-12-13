@@ -134,6 +134,54 @@ pub fn resolve_mailbox_identity(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxSyncIdentity {
+    pub identity: ImapMailboxIdentity,
+    pub uidvalidity_changed: bool,
+    pub next_epoch: i64,
+}
+
+pub fn prepare_mailbox_sync_identity(
+    connection: &Connection,
+    account_id: &str,
+    server_name_raw: &str,
+    uidvalidity: u32,
+    uidnext: u32,
+) -> Result<MailboxSyncIdentity, SyncError> {
+    let identity = resolve_mailbox_identity(
+        connection,
+        account_id,
+        server_name_raw,
+        uidvalidity,
+        uidnext,
+    )?;
+    let (stored_uidvalidity, sync_epoch): (Option<i64>, i64) = connection
+        .query_row(
+            "SELECT uidvalidity, sync_epoch
+             FROM folders
+             WHERE account_id = ?1 AND server_name_raw = ?2",
+            params![account_id, server_name_raw],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(SyncError::Sqlite)?
+        .ok_or(SyncError::UnknownFolder)?;
+    let uidvalidity_changed =
+        stored_uidvalidity.is_some_and(|stored| stored != i64::from(uidvalidity));
+    let next_epoch = if uidvalidity_changed {
+        sync_epoch
+            .checked_add(1)
+            .ok_or(SyncError::InvalidOperation)?
+    } else {
+        sync_epoch
+    };
+    Ok(MailboxSyncIdentity {
+        identity,
+        uidvalidity_changed,
+        next_epoch,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +440,51 @@ mod tests {
             ),
             Err(SyncError::UnknownFolder)
         ));
+    }
+
+    #[test]
+    fn mailbox_sync_identity_detects_uidvalidity_reset() {
+        let connection = Connection::open_in_memory().expect("open");
+        crate::db::configure_connection(&connection).expect("configure");
+        crate::db::migrate(&connection, crate::db::MIGRATIONS, None).expect("migrate");
+        connection
+            .execute(
+                "INSERT INTO accounts
+                 (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+                 VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'a', '{}', 'u',
+                         'password', 'r', 'active')",
+                [],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO folders
+                 (id, account_id, server_name_raw, display_name, uidvalidity, uidnext, sync_epoch)
+                 VALUES ('inbox-a', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+                         'INBOX', 'INBOX', 4242, 9, 3)",
+                [],
+            )
+            .expect("folder");
+
+        let same = prepare_mailbox_sync_identity(
+            &connection,
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "INBOX",
+            4242,
+            9,
+        )
+        .expect("same epoch");
+        assert!(!same.uidvalidity_changed);
+        assert_eq!(same.next_epoch, 3);
+        let changed = prepare_mailbox_sync_identity(
+            &connection,
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "INBOX",
+            4243,
+            51,
+        )
+        .expect("changed epoch");
+        assert!(changed.uidvalidity_changed);
+        assert_eq!(changed.next_epoch, 4);
     }
 }
