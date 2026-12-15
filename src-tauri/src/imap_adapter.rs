@@ -19,6 +19,41 @@ pub struct ImapFetchedUid {
     pub sender: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UidSearchCompletion {
+    Complete,
+    MissingCompletion,
+    WrongTag,
+    Rejected,
+    MissingSearchData,
+    DuplicateUids,
+    InvalidUids,
+    ReadError,
+    UnexpectedResponse,
+}
+
+pub fn normalize_uid_search_completion(
+    completion: UidSearchCompletion,
+    uids: &[u32],
+    limit: usize,
+) -> Result<Vec<u32>, SyncError> {
+    if completion != UidSearchCompletion::Complete {
+        return Err(SyncError::InvalidOperation);
+    }
+    if !(1..=1_000).contains(&limit) || uids.len() > limit {
+        return Err(SyncError::InvalidOperation);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(uids.len());
+    let mut normalized = Vec::with_capacity(uids.len());
+    for uid in uids {
+        if *uid == 0 || !seen.insert(*uid) {
+            return Err(SyncError::InvalidOperation);
+        }
+        normalized.push(*uid);
+    }
+    Ok(normalized)
+}
+
 pub fn validate_fetched_uid_set(
     uids: &[ImapFetchedUid],
     limit: usize,
@@ -536,6 +571,38 @@ mod tests {
         let oversized: Vec<ImapFetchedUid> = (1..=101).map(fetched).collect();
         assert!(matches!(
             validate_fetched_uid_set(&oversized, 100),
+            Err(SyncError::InvalidOperation)
+        ));
+    }
+
+    #[test]
+    fn uid_search_only_accepts_complete_tagged_ok_without_duplicates() {
+        assert_eq!(
+            normalize_uid_search_completion(UidSearchCompletion::Complete, &[8, 9], 100)
+                .expect("complete"),
+            vec![8, 9]
+        );
+        for completion in [
+            UidSearchCompletion::MissingCompletion,
+            UidSearchCompletion::WrongTag,
+            UidSearchCompletion::Rejected,
+            UidSearchCompletion::MissingSearchData,
+            UidSearchCompletion::DuplicateUids,
+            UidSearchCompletion::InvalidUids,
+            UidSearchCompletion::ReadError,
+            UidSearchCompletion::UnexpectedResponse,
+        ] {
+            assert!(matches!(
+                normalize_uid_search_completion(completion, &[8], 100),
+                Err(SyncError::InvalidOperation)
+            ));
+        }
+        assert!(matches!(
+            normalize_uid_search_completion(UidSearchCompletion::Complete, &[8, 8], 100),
+            Err(SyncError::InvalidOperation)
+        ));
+        assert!(matches!(
+            normalize_uid_search_completion(UidSearchCompletion::Complete, &[0], 100),
             Err(SyncError::InvalidOperation)
         ));
     }

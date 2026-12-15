@@ -78,7 +78,7 @@ IMAP候補はasync-imap等。ただし名称だけで採用しない。Phase 00�
 
 ## 5. 保存モデル
 
-UIDはメールボックス内でのみ有効。Message-IDは欠落・重複するため主キーにしない。IMAP fetch adapterはaccount/folder/UIDVALIDITYとUIDを同一identityとして付与し、UID=0・負日時・範囲外modseq・batch上限超を拒否する。flagsは文字列配列、envelopeはJSON objectとして検証し、flags/subject/envelope/senderの固定byte上限を超えるinputも拒否する。candidate UID setは重複・zero・1001件超を拒否する。candidate相当のmetadataは`apply_metadata_batch`経由で製品sync storeへ投入でき、実mailbox/network/sessionは別途接続する。`prepare_mailbox_sync_identity`はstored UIDVALIDITYとcandidate UIDVALIDITYを比較し、変更時だけsync_epochを加算する。
+UIDはメールボックス内でのみ有効。Message-IDは欠落・重複するため主キーにしない。IMAP fetch adapterはaccount/folder/UIDVALIDITYとUIDを同一identityとして付与し、UID=0・負日時・範囲外modseq・batch上限超を拒否する。flagsは文字列配列、envelopeはJSON objectとして検証し、flags/subject/envelope/senderの固定byte上限を超えるinputも拒否する。candidate UID setは重複・zero・1001件超を拒否する。UID SEARCHはtagged OK completeを必要とし、NO/BAD/EOF/wrong tag/重複/欠損completionを成功結果へ変換しない。candidate相当のmetadataは`apply_metadata_batch`経由で製品sync storeへ投入でき、実mailbox/network/sessionは別途接続する。`prepare_mailbox_sync_identity`はstored UIDVALIDITYとcandidate UIDVALIDITYを比較し、変更時だけsync_epochを加算する。
 
 | テーブル | 主な列と制約 |
 |---|---|

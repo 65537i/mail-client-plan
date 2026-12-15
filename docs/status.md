@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 26: UID SEARCH completion の製品正規化
+
+- `UidSearchCompletion`と`normalize_uid_search_completion`は候補のtagged OK以外を拒否し、UID=0/重複をrejectする。NO/BAD/EOF/wrong tag/duplicate/missing completionは製品syncへ成功UID setとして渡さない。
+- 検証(Windows ARM64 native + LLVM): lib 52 passed(追加: UID SEARCH complete以外のrejectとduplicate/zero)、IMAP candidate suite 55 passed、fmt、clippy `-D warnings`成功。
+
 ### Phase 07 slice 25: candidate UID set の重複/範囲検証
 
 - `validate_fetched_uid_set`はcandidate UID setを重複・UID=0・負日時・modseq範囲外・上限超で検証し、検証済みvectorを返す。上限は1〜1000件。
