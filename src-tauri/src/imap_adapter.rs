@@ -54,6 +54,79 @@ pub fn normalize_uid_search_completion(
     Ok(normalized)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UidFetchBatch {
+    pub uids: Vec<u32>,
+}
+
+pub fn build_uid_fetch_batches(
+    identity: &ImapMailboxIdentity,
+    expected_epoch: i64,
+    uids: &[u32],
+    batch_size: usize,
+) -> Result<Vec<UidFetchBatch>, SyncError> {
+    if identity.account_id.is_empty()
+        || identity.folder_id.is_empty()
+        || identity.uidvalidity == 0
+        || identity.uidnext == 0
+        || expected_epoch < 0
+        || !(1..=1_000).contains(&batch_size)
+        || uids.len() > 1_000
+    {
+        return Err(SyncError::InvalidOperation);
+    }
+
+    let mut normalized = uids.to_vec();
+    let mut seen = std::collections::HashSet::with_capacity(normalized.len());
+    for uid in &normalized {
+        if *uid == 0 || *uid >= identity.uidnext || !seen.insert(*uid) {
+            return Err(SyncError::InvalidOperation);
+        }
+    }
+    normalized.sort_unstable();
+
+    Ok(normalized
+        .chunks(batch_size)
+        .map(|uids| UidFetchBatch {
+            uids: uids.to_vec(),
+        })
+        .collect())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UidFetchRequest {
+    pub account_id: String,
+    pub server_name_raw: String,
+    pub uidvalidity: u32,
+    pub uidnext: u32,
+    pub completion: UidSearchCompletion,
+    pub uids: Vec<u32>,
+    pub batch_size: usize,
+}
+
+pub fn prepare_uid_fetch_batches(
+    connection: &Connection,
+    request: &UidFetchRequest,
+) -> Result<Vec<UidFetchBatch>, SyncError> {
+    let normalized = normalize_uid_search_completion(request.completion, &request.uids, 1_000)?;
+    let prepared = prepare_mailbox_sync_identity(
+        connection,
+        &request.account_id,
+        &request.server_name_raw,
+        request.uidvalidity,
+        request.uidnext,
+    )?;
+    if prepared.uidvalidity_changed {
+        return Err(SyncError::InvalidCheckpoint);
+    }
+    build_uid_fetch_batches(
+        &prepared.identity,
+        prepared.next_epoch,
+        &normalized,
+        request.batch_size,
+    )
+}
+
 pub fn validate_fetched_uid_set(
     uids: &[ImapFetchedUid],
     limit: usize,
@@ -603,6 +676,33 @@ mod tests {
         ));
         assert!(matches!(
             normalize_uid_search_completion(UidSearchCompletion::Complete, &[0], 100),
+            Err(SyncError::InvalidOperation)
+        ));
+    }
+
+    #[test]
+    fn uid_search_result_is_split_into_bounded_uid_fetch_batches() {
+        let identity = ImapMailboxIdentity {
+            account_id: "account-a".to_owned(),
+            folder_id: "folder-a".to_owned(),
+            uidvalidity: 4242,
+            uidnext: 12,
+        };
+        let batches = build_uid_fetch_batches(&identity, 3, &[11, 8, 9, 10], 2)
+            .expect("bounded FETCH batches");
+        assert_eq!(
+            batches,
+            vec![
+                UidFetchBatch { uids: vec![8, 9] },
+                UidFetchBatch { uids: vec![10, 11] },
+            ]
+        );
+        assert!(matches!(
+            build_uid_fetch_batches(&identity, 3, &[12], 2),
+            Err(SyncError::InvalidOperation)
+        ));
+        assert!(matches!(
+            build_uid_fetch_batches(&identity, 3, &[8, 8], 2),
             Err(SyncError::InvalidOperation)
         ));
     }

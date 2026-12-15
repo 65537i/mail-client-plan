@@ -10,6 +10,7 @@ use async_imap::imap_proto::{AttributeValue, MailboxDatum, Response, Status};
 use async_imap::types::{Capability, Flag, UnsolicitedResponse};
 use async_imap::{Authenticator, Client, Session};
 use futures_util::StreamExt;
+use mail_client_lib::imap_adapter::{UidSearchCompletion, normalize_uid_search_completion};
 use rcgen::generate_simple_self_signed;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
@@ -71,6 +72,20 @@ enum SearchRejection {
     No,
     Bad,
     Other,
+}
+
+fn map_raw_uid_search_completion(result: &RawUidSearchResult) -> UidSearchCompletion {
+    match result {
+        RawUidSearchResult::Complete(_) => UidSearchCompletion::Complete,
+        RawUidSearchResult::MissingSearchData(_) => UidSearchCompletion::MissingSearchData,
+        RawUidSearchResult::DuplicateUids(_) => UidSearchCompletion::DuplicateUids,
+        RawUidSearchResult::InvalidUids(_) => UidSearchCompletion::InvalidUids,
+        RawUidSearchResult::Rejected { .. } => UidSearchCompletion::Rejected,
+        RawUidSearchResult::MissingCompletion(_) => UidSearchCompletion::MissingCompletion,
+        RawUidSearchResult::WrongTag(_) => UidSearchCompletion::WrongTag,
+        RawUidSearchResult::ReadError { .. } => UidSearchCompletion::ReadError,
+        RawUidSearchResult::UnexpectedResponse(_) => UidSearchCompletion::UnexpectedResponse,
+    }
 }
 
 struct SyntheticXoauth2;
@@ -1500,6 +1515,42 @@ async fn ac06_starttls_xoauth2_idle_notification_and_cancellation_restore_sessio
             other => panic!("expected complete UID SEARCH result, got {other:?}"),
         };
         assert_eq!(complete_uids, [50].into_iter().collect());
+        let complete_result = RawUidSearchResult::Complete(complete_uids.clone());
+        let normalized = normalize_uid_search_completion(
+            map_raw_uid_search_completion(&complete_result),
+            &complete_uids.into_iter().collect::<Vec<_>>(),
+            100,
+        )
+        .expect("complete candidate UID SEARCH is accepted by the product adapter");
+        assert_eq!(normalized, vec![50]);
+        for rejected in [
+            RawUidSearchResult::Rejected {
+                status: SearchRejection::No,
+                uids: [50].into_iter().collect(),
+            },
+            RawUidSearchResult::MissingCompletion([49, 50].into_iter().collect()),
+            RawUidSearchResult::WrongTag([49, 50].into_iter().collect()),
+            RawUidSearchResult::DuplicateUids([50].into_iter().collect()),
+            RawUidSearchResult::InvalidUids([0, 50].into_iter().collect()),
+            RawUidSearchResult::MissingSearchData(HashSet::new()),
+        ] {
+            assert!(normalize_uid_search_completion(
+                map_raw_uid_search_completion(&rejected),
+                &match &rejected {
+                    RawUidSearchResult::MissingSearchData(uids)
+                    | RawUidSearchResult::DuplicateUids(uids)
+                    | RawUidSearchResult::InvalidUids(uids)
+                    | RawUidSearchResult::MissingCompletion(uids)
+                    | RawUidSearchResult::WrongTag(uids) => uids.iter().copied().collect::<Vec<_>>(),
+                    RawUidSearchResult::Rejected { uids, .. } => {
+                        uids.iter().copied().collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                },
+                100,
+            )
+            .is_err());
+        }
         assert_eq!(
             raw_uid_search(&mut session).await.expect("raw empty UID SEARCH"),
             RawUidSearchResult::Complete(HashSet::new())

@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 27: complete UID SEARCH の bounded FETCH batch
+
+- `UidFetchRequest`/`prepare_uid_fetch_batches`はcandidate UID SEARCHを製品completionへ正規化し、account/folder解決後にUIDNEXT未満・重複なしのUIDを昇順で最大1000件のbatchへ分割する。UIDVALIDITY resetを検出した場合はold epochのFETCHを拒否する。
+- 候補IMAP試験ではraw `RawUidSearchResult`を製品`UidSearchCompletion`へ変換し、complete UID 50だけを受理、NO/BAD・EOF・wrong tag・duplicate・invalid・missing SEARCH dataをrejectする回帰を追加。
+- 検証(Windows ARM64 native + LLVM): lib 50 passed、IMAP candidate suite 14 passed、clippy `-D warnings`、fmt成功。実IMAP sessionへFETCH batchを送る処理とUIDVALIDITY reset時のepoch更新は未接続。
+
 ### Phase 07 slice 26: UID SEARCH completion の製品正規化
 
 - `UidSearchCompletion`と`normalize_uid_search_completion`は候補のtagged OK以外を拒否し、UID=0/重複をrejectする。NO/BAD/EOF/wrong tag/duplicate/missing completionは製品syncへ成功UID setとして渡さない。
