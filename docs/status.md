@@ -4,6 +4,11 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
+
+- 強制終了/reindex recoveryの子プロセスmarker待ちは、Windowsで短い初期ファイルが一時的に読める競合を「malformed」と即失敗せず、正しい`ready`内容または期限までbounded waitへ変更した。
+- 検証(Windows ARM64 native + LLVM):対象の`ac19_forced_termination_rolls_back_partial_normalization_reindex` 1 passed。Windows x64の同再実行ではこのmarker競合が失敗要因だったため、別commitのCI再実行で確認する。
+
 ### Phase 07 slice 27: complete UID SEARCH の bounded FETCH batch
 
 - `UidFetchRequest`/`prepare_uid_fetch_batches`はcandidate UID SEARCHを製品completionへ正規化し、account/folder解決後にUIDNEXT未満・重複なしのUIDを昇順で最大1000件のbatchへ分割する。UIDVALIDITY resetを検出した場合はold epochのFETCHを拒否する。

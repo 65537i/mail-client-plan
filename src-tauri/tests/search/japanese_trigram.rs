@@ -46,7 +46,7 @@ fn wait_for_crash_test_ready(child: &mut Child, ready_path: &Path) -> Result<(),
     loop {
         match fs::read(ready_path) {
             Ok(contents) if contents == b"ready" => return Ok(()),
-            Ok(_) => return Err("child readiness marker was malformed"),
+            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err("failed to read child readiness marker"),
         }
