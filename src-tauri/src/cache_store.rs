@@ -1,7 +1,7 @@
 //! Account-scoped cache metadata and fail-safe LRU eviction planning.
 //! This module does not delete blob files or silently discard protected mail.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheEntry {
@@ -32,6 +32,14 @@ pub struct CacheEvictionPlan {
     pub remaining_bytes_to_free: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEvictionTicket {
+    pub id: String,
+    pub account_id: String,
+    pub cache_key: String,
+    pub size_bytes: i64,
+}
+
 impl CacheKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -50,6 +58,7 @@ impl CacheKind {
 #[derive(Debug)]
 pub enum CacheError {
     InvalidEntry,
+    EvictionInProgress,
     Sqlite(rusqlite::Error),
 }
 
@@ -90,7 +99,18 @@ pub fn upsert_cache_entry(
     entry: &CacheEntry,
 ) -> Result<(), CacheError> {
     validate_entry(entry)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current_state: Option<String> = transaction
+        .query_row(
+            "SELECT eviction_state FROM cache_entries
+             WHERE account_id = ?1 AND cache_key = ?2",
+            params![entry.account_id, entry.cache_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current_state.as_deref() == Some("evicting") {
+        return Err(CacheError::EvictionInProgress);
+    }
     transaction.execute(
         "INSERT INTO cache_entries
             (id, account_id, message_id, kind, cache_key, size_bytes,
@@ -131,7 +151,7 @@ pub fn pin_cache_entry(
     }
     let updated = connection.execute(
         "UPDATE cache_entries SET pinned = ?1
-         WHERE account_id = ?2 AND cache_key = ?3",
+         WHERE account_id = ?2 AND cache_key = ?3 AND eviction_state = 'active'",
         params![i64::from(pinned), account_id, cache_key],
     )?;
     Ok(updated == 1)
@@ -150,10 +170,120 @@ pub fn touch_cache_access(
     let updated = connection.execute(
         "UPDATE cache_entries
          SET last_accessed_at = MAX(last_accessed_at, ?1)
-         WHERE account_id = ?2 AND cache_key = ?3",
+         WHERE account_id = ?2 AND cache_key = ?3 AND eviction_state = 'active'",
         params![accessed_at, account_id, cache_key],
     )?;
     Ok(updated == 1)
+}
+
+pub fn claim_cache_eviction(
+    connection: &mut Connection,
+    account_id: &str,
+    cache_key: &str,
+) -> Result<Option<CacheEvictionTicket>, CacheError> {
+    if !valid_uuid(account_id) || cache_key.is_empty() || cache_key.len() > 1024 {
+        return Err(CacheError::InvalidEntry);
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ticket = transaction
+        .query_row(
+            "SELECT id, account_id, cache_key, size_bytes
+             FROM cache_entries
+             WHERE account_id = ?1 AND cache_key = ?2
+               AND protected = 0 AND pinned = 0 AND eviction_state = 'active'",
+            params![account_id, cache_key],
+            |row| {
+                Ok(CacheEvictionTicket {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    cache_key: row.get(2)?,
+                    size_bytes: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ticket) = ticket.as_ref() {
+        transaction.execute(
+            "UPDATE cache_entries SET eviction_state = 'evicting'
+             WHERE id = ?1 AND account_id = ?2 AND cache_key = ?3
+               AND eviction_state = 'active' AND protected = 0 AND pinned = 0",
+            params![ticket.id, ticket.account_id, ticket.cache_key],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(ticket)
+}
+
+/// Returns claimed entries so startup recovery can safely retry idempotent blob removal.
+pub fn pending_cache_evictions(
+    connection: &Connection,
+    account_id: &str,
+    limit: usize,
+) -> Result<Vec<CacheEvictionTicket>, CacheError> {
+    if !valid_uuid(account_id) || !(1..=1_000).contains(&limit) {
+        return Err(CacheError::InvalidEntry);
+    }
+    let mut statement = connection.prepare(
+        "SELECT id, account_id, cache_key, size_bytes
+         FROM cache_entries
+         WHERE account_id = ?1 AND eviction_state = 'evicting'
+         ORDER BY id ASC LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![account_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+        |row| {
+            Ok(CacheEvictionTicket {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                cache_key: row.get(2)?,
+                size_bytes: row.get(3)?,
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(CacheError::Sqlite)
+}
+
+/// Re-enables an entry when external blob deletion failed before removing the file.
+pub fn restore_cache_eviction(
+    connection: &Connection,
+    ticket: &CacheEvictionTicket,
+) -> Result<bool, CacheError> {
+    if !valid_uuid(&ticket.id)
+        || !valid_uuid(&ticket.account_id)
+        || ticket.cache_key.is_empty()
+        || ticket.cache_key.len() > 1024
+    {
+        return Err(CacheError::InvalidEntry);
+    }
+    let updated = connection.execute(
+        "UPDATE cache_entries SET eviction_state = 'active'
+         WHERE id = ?1 AND account_id = ?2 AND cache_key = ?3
+           AND eviction_state = 'evicting'",
+        params![ticket.id, ticket.account_id, ticket.cache_key],
+    )?;
+    Ok(updated == 1)
+}
+
+/// Call only after the external blob was removed successfully or was already absent.
+pub fn complete_cache_eviction(
+    connection: &Connection,
+    ticket: &CacheEvictionTicket,
+) -> Result<bool, CacheError> {
+    if !valid_uuid(&ticket.id)
+        || !valid_uuid(&ticket.account_id)
+        || ticket.cache_key.is_empty()
+        || ticket.cache_key.len() > 1024
+    {
+        return Err(CacheError::InvalidEntry);
+    }
+    let removed = connection.execute(
+        "DELETE FROM cache_entries
+         WHERE id = ?1 AND account_id = ?2 AND cache_key = ?3
+           AND eviction_state = 'evicting' AND protected = 0",
+        params![ticket.id, ticket.account_id, ticket.cache_key],
+    )?;
+    Ok(removed == 1)
 }
 
 pub fn plan_cache_eviction(
@@ -190,6 +320,7 @@ pub fn plan_cache_eviction(
                 last_accessed_at, pinned
          FROM cache_entries
          WHERE account_id = ?1 AND protected = 0 AND pinned = 0
+           AND eviction_state = 'active'
          ORDER BY last_accessed_at ASC, id ASC
          LIMIT ?2",
     )?;
@@ -414,6 +545,103 @@ mod tests {
             )
             .expect("foreign timestamp");
         assert_eq!(foreign_accessed_at, 30);
+    }
+
+    #[test]
+    fn eviction_claim_recovers_after_restart_and_finishes_only_after_blob_removal() {
+        let mut db = store();
+        upsert_cache_entry(
+            &mut db,
+            &entry(
+                "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "body",
+                CacheKind::Body,
+                40,
+                1,
+            ),
+        )
+        .expect("body");
+
+        let ticket = claim_cache_eviction(&mut db, ACCOUNT, "body")
+            .expect("claim")
+            .expect("eligible body");
+        assert!(
+            claim_cache_eviction(&mut db, ACCOUNT, "body")
+                .expect("duplicate claim")
+                .is_none()
+        );
+        assert!(matches!(
+            upsert_cache_entry(
+                &mut db,
+                &entry(
+                    "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                    "body",
+                    CacheKind::Body,
+                    40,
+                    2,
+                ),
+            ),
+            Err(CacheError::EvictionInProgress)
+        ));
+        assert!(!touch_cache_access(&db, ACCOUNT, "body", 2).expect("touch while evicting"));
+        assert_eq!(
+            pending_cache_evictions(&db, ACCOUNT, 10).expect("recovery scan"),
+            vec![ticket.clone()]
+        );
+
+        assert!(restore_cache_eviction(&db, &ticket).expect("restore on blob delete failure"));
+        assert!(!complete_cache_eviction(&db, &ticket).expect("cannot complete active entry"));
+        let retry = claim_cache_eviction(&mut db, ACCOUNT, "body")
+            .expect("retry claim")
+            .expect("eligible after restore");
+        assert!(complete_cache_eviction(&db, &retry).expect("complete after successful removal"));
+        assert!(!complete_cache_eviction(&db, &retry).expect("completion is idempotent"));
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM cache_entries WHERE account_id = ?1",
+                params![ACCOUNT],
+                |row| row.get(0),
+            )
+            .expect("remaining cache entries");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn eviction_claim_rejects_pinned_and_protected_entries() {
+        let mut db = store();
+        upsert_cache_entry(
+            &mut db,
+            &entry(
+                "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "pinned",
+                CacheKind::Body,
+                40,
+                1,
+            ),
+        )
+        .expect("body");
+        upsert_cache_entry(
+            &mut db,
+            &entry(
+                "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "draft",
+                CacheKind::Draft,
+                40,
+                1,
+            ),
+        )
+        .expect("draft");
+        assert!(pin_cache_entry(&mut db, ACCOUNT, "pinned", true).expect("pin"));
+        assert!(
+            claim_cache_eviction(&mut db, ACCOUNT, "pinned")
+                .expect("pinned claim")
+                .is_none()
+        );
+        assert!(
+            claim_cache_eviction(&mut db, ACCOUNT, "draft")
+                .expect("protected claim")
+                .is_none()
+        );
     }
 
     #[test]

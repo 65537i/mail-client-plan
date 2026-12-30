@@ -59,6 +59,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "cache_entries",
         sql: CACHE_ENTRIES_SCHEMA_SQL,
     },
+    Migration {
+        version: 10,
+        name: "cache_eviction_state",
+        sql: CACHE_EVICTION_STATE_SQL,
+    },
 ];
 
 const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
@@ -188,6 +193,13 @@ const CACHE_ENTRIES_SCHEMA_SQL: &str = "
         ON cache_entries (account_id, cache_key);
     CREATE INDEX cache_entries_lru
         ON cache_entries (account_id, protected, pinned, last_accessed_at, id);
+";
+
+const CACHE_EVICTION_STATE_SQL: &str = "
+    ALTER TABLE cache_entries ADD COLUMN eviction_state TEXT NOT NULL DEFAULT 'active'
+        CHECK (eviction_state IN ('active', 'evicting'));
+    CREATE INDEX cache_entries_eviction_recovery
+        ON cache_entries (account_id, eviction_state, id);
 ";
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
@@ -507,7 +519,7 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 9);
+        assert_eq!(schema_version(&connection).expect("version"), 10);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
         assert!(table_exists(&connection, "sync_checkpoints"));
@@ -648,7 +660,7 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 9);
+        assert_eq!(schema_version(&reopened).expect("version"), 10);
     }
 
     fn migrated() -> Connection {
@@ -839,14 +851,14 @@ mod tests {
     }
 
     #[test]
-    fn v9_upgrade_adds_account_scoped_cache_entries_and_keeps_a_backup() {
+    fn v9_and_v10_upgrades_preserve_cache_entries_and_keep_backups() {
         let directory = TemporaryDirectory::new("v8-to-v9");
         let path = directory.0.join("mail.db");
         let connection = Connection::open(&path).expect("open");
         migrate(&connection, &MIGRATIONS[..8], Some(&path)).expect("v8");
         add_account(&connection, ACCOUNT_A);
         add_folder(&connection, "inbox", ACCOUNT_A, "INBOX");
-        migrate(&connection, MIGRATIONS, Some(&path)).expect("v9");
+        migrate(&connection, &MIGRATIONS[..9], Some(&path)).expect("v9");
         assert_eq!(schema_version(&connection).expect("version"), 9);
         connection
             .execute(
@@ -857,9 +869,22 @@ mod tests {
                 [ACCOUNT_A],
             )
             .expect("protected draft cache entry");
-        let backup = Connection::open(backup_path(&path, 8, 9)).expect("open backup");
-        assert_eq!(schema_version(&backup).expect("backup version"), 8);
-        assert!(!table_exists(&backup, "cache_entries"));
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v10");
+        assert_eq!(schema_version(&connection).expect("version"), 10);
+        let eviction_state: String = connection
+            .query_row(
+                "SELECT eviction_state FROM cache_entries WHERE cache_key = 'draft-key'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("preserved cache entry state");
+        assert_eq!(eviction_state, "active");
+        let v9_backup = Connection::open(backup_path(&path, 8, 9)).expect("open v9 backup");
+        assert_eq!(schema_version(&v9_backup).expect("backup version"), 8);
+        assert!(!table_exists(&v9_backup, "cache_entries"));
+        let v10_backup = Connection::open(backup_path(&path, 9, 10)).expect("open v10 backup");
+        assert_eq!(schema_version(&v10_backup).expect("backup version"), 9);
+        assert!(table_exists(&v10_backup, "cache_entries"));
     }
 
     #[test]

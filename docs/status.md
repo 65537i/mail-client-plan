@@ -21,6 +21,12 @@
 - cache hit時にaccount + opaque cache keyでaccess時刻を更新するAPIを追加し、古い/逆行した時刻入力では既存時刻を後退させない。未知entryはfalseを返す。
 - 検証: account scope、未登録key、時刻逆行の回帰を含むWindows ARM64 lib 55 passed、Clippy `-D warnings`、fmt成功。全6ターゲット full CI run 52748656744 success。
 
+### Phase 07 slice 32: crash-recoverable cache eviction handshake
+
+- migration v10はcache rowに`active`/`evicting`状態を追加。claimはunpinned・unprotectedのactive entryのみをaccount + keyで取得し、削除実行は外部blob storeへ委ねる。
+- startup recovery用のbounded pending query、blob removal failure時のrestore、blob removal成功または既に不存在の後にだけ呼ぶcompleteを追加。evicting中のtouch/pin/upsertで競合状態を成功扱いしない。evicting entryは新規LRU planに重複計上しない。
+- 検証: Windows ARM64 lib 57 passed。crash後の再発見、失敗時restore、再claim後complete、completeの冪等性、pinned/draft claim拒否、v9→v10データ保全、Clippy `-D warnings`、fmt成功。3OS CI未実施。
+
 ### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
 
 - 強制終了/reindex recoveryの子プロセスmarker待ちは、Windowsで短い初期ファイルが一時的に読める競合を「malformed」と即失敗せず、正しい`ready`内容または期限までbounded waitへ変更した。
