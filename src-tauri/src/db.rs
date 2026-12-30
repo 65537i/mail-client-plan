@@ -54,6 +54,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "unknown_pending_flag_state",
         sql: UNKNOWN_PENDING_FLAG_STATE_SQL,
     },
+    Migration {
+        version: 9,
+        name: "cache_entries",
+        sql: CACHE_ENTRIES_SCHEMA_SQL,
+    },
 ];
 
 const SYNC_CHECKPOINTS_SCHEMA_SQL: &str = "
@@ -159,6 +164,30 @@ const UNKNOWN_PENDING_FLAG_STATE_SQL: &str = "
     BEGIN
         SELECT RAISE(ABORT, 'pending operation target is immutable');
     END;
+";
+
+const CACHE_ENTRIES_SCHEMA_SQL: &str = "
+    CREATE TABLE cache_entries (
+        id TEXT PRIMARY KEY CHECK (length(id) = 36),
+        account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        message_id INTEGER,
+        kind TEXT NOT NULL CHECK (kind IN ('body', 'attachment', 'draft', 'outbox')),
+        cache_key TEXT NOT NULL CHECK (length(cache_key) BETWEEN 1 AND 1024),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+        last_accessed_at INTEGER NOT NULL CHECK (last_accessed_at >= 0),
+        pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+        protected INTEGER NOT NULL DEFAULT 0 CHECK (protected IN (0, 1)),
+        FOREIGN KEY (message_id, account_id)
+            REFERENCES messages (id, account_id) ON DELETE CASCADE,
+        CHECK (
+            (kind IN ('draft', 'outbox') AND protected = 1)
+            OR (kind NOT IN ('draft', 'outbox') AND protected = 0)
+        )
+    ) STRICT;
+    CREATE UNIQUE INDEX cache_entries_account_key
+        ON cache_entries (account_id, cache_key);
+    CREATE INDEX cache_entries_lru
+        ON cache_entries (account_id, protected, pinned, last_accessed_at, id);
 ";
 
 // Account scope is enforced by composite foreign keys so a folder or message can never be
@@ -478,7 +507,7 @@ mod tests {
         configure_connection(&connection).expect("configure");
         migrate(&connection, MIGRATIONS, None).expect("first migrate");
         migrate(&connection, MIGRATIONS, None).expect("second migrate is a no-op");
-        assert_eq!(schema_version(&connection).expect("version"), 8);
+        assert_eq!(schema_version(&connection).expect("version"), 9);
         assert!(table_exists(&connection, "message_fts"));
         assert!(table_exists(&connection, "messages"));
         assert!(table_exists(&connection, "sync_checkpoints"));
@@ -619,7 +648,7 @@ mod tests {
         search::check_search_index_integrity(&connection).expect("integrity");
         drop(connection);
         let reopened = open(&path).expect("reopen is idempotent");
-        assert_eq!(schema_version(&reopened).expect("version"), 8);
+        assert_eq!(schema_version(&reopened).expect("version"), 9);
     }
 
     fn migrated() -> Connection {
@@ -786,7 +815,7 @@ mod tests {
                 [ACCOUNT_A],
             )
             .expect("seed operation");
-        migrate(&connection, MIGRATIONS, Some(&path)).expect("v8");
+        migrate(&connection, &MIGRATIONS[..8], Some(&path)).expect("v8");
         assert_eq!(schema_version(&connection).expect("version"), 8);
         let count: i64 = connection
             .query_row(
@@ -807,6 +836,30 @@ mod tests {
         );
         let backup = Connection::open(backup_path(&path, 7, 8)).expect("open backup");
         assert_eq!(schema_version(&backup).expect("backup version"), 7);
+    }
+
+    #[test]
+    fn v9_upgrade_adds_account_scoped_cache_entries_and_keeps_a_backup() {
+        let directory = TemporaryDirectory::new("v8-to-v9");
+        let path = directory.0.join("mail.db");
+        let connection = Connection::open(&path).expect("open");
+        migrate(&connection, &MIGRATIONS[..8], Some(&path)).expect("v8");
+        add_account(&connection, ACCOUNT_A);
+        add_folder(&connection, "inbox", ACCOUNT_A, "INBOX");
+        migrate(&connection, MIGRATIONS, Some(&path)).expect("v9");
+        assert_eq!(schema_version(&connection).expect("version"), 9);
+        connection
+            .execute(
+                "INSERT INTO cache_entries
+                 (id, account_id, kind, cache_key, size_bytes, last_accessed_at, pinned, protected)
+                 VALUES ('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', ?1, 'draft',
+                         'draft-key', 100, 1, 0, 1)",
+                [ACCOUNT_A],
+            )
+            .expect("protected draft cache entry");
+        let backup = Connection::open(backup_path(&path, 8, 9)).expect("open backup");
+        assert_eq!(schema_version(&backup).expect("backup version"), 8);
+        assert!(!table_exists(&backup, "cache_entries"));
     }
 
     #[test]

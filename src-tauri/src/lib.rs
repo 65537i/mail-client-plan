@@ -383,6 +383,8 @@ mod secret_store_unavailable_tests {
     }
 }
 #[cfg(feature = "search")]
+pub mod cache_store;
+#[cfg(feature = "search")]
 pub mod db;
 #[cfg(feature = "search")]
 pub mod imap_adapter;

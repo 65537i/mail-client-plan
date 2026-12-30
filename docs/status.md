@@ -4,6 +4,12 @@
 
 ## 現在の範囲
 
+### Phase 07 slice 29: cache entry LRU と protected eviction
+
+- migration v9はaccount-scoped `cache_entries`を追加し、body/attachment/draft/outbox、size、LRU時刻、pinned/protectedを保持する。draft/outboxはprotectedでLRU eviction対象から除外する。
+- `cache_store`はUUID/サイズ/keyを検証し、quota超過時にunpinned・unprotected entryだけを最古順で選ぶ。選択は削除を実行せず、account削除はcascadeでcache metadataを除去する。
+- 検証: Windows ARM64 lib 53 passed、cache target 2 passed、v9 migration 1 passed、Clippy `-D warnings`、fmt成功。
+
 ### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
 
 - 強制終了/reindex recoveryの子プロセスmarker待ちは、Windowsで短い初期ファイルが一時的に読める競合を「malformed」と即失敗せず、正しい`ready`内容または期限までbounded waitへ変更した。
