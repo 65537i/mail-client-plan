@@ -19,7 +19,7 @@
 ### Phase 07 slice 31: cache access時のLRU更新
 
 - cache hit時にaccount + opaque cache keyでaccess時刻を更新するAPIを追加し、古い/逆行した時刻入力では既存時刻を後退させない。未知entryはfalseを返す。
-- 検証: account scope、未登録key、時刻逆行の回帰を含むWindows ARM64 lib 55 passed、Clippy `-D warnings`、fmt成功。全6ターゲットCIは未実施。
+- 検証: account scope、未登録key、時刻逆行の回帰を含むWindows ARM64 lib 55 passed、Clippy `-D warnings`、fmt成功。全6ターゲット full CI run 52748656744 success。
 
 ### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
 
