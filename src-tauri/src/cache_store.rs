@@ -137,6 +137,25 @@ pub fn pin_cache_entry(
     Ok(updated == 1)
 }
 
+pub fn touch_cache_access(
+    connection: &Connection,
+    account_id: &str,
+    cache_key: &str,
+    accessed_at: i64,
+) -> Result<bool, CacheError> {
+    if !valid_uuid(account_id) || cache_key.is_empty() || cache_key.len() > 1024 || accessed_at < 0
+    {
+        return Err(CacheError::InvalidEntry);
+    }
+    let updated = connection.execute(
+        "UPDATE cache_entries
+         SET last_accessed_at = MAX(last_accessed_at, ?1)
+         WHERE account_id = ?2 AND cache_key = ?3",
+        params![accessed_at, account_id, cache_key],
+    )?;
+    Ok(updated == 1)
+}
+
 pub fn plan_cache_eviction(
     connection: &Connection,
     account_id: &str,
@@ -340,6 +359,61 @@ mod tests {
         assert_eq!(plan.current_bytes, 200);
         assert_eq!(plan.planned_bytes, 0);
         assert_eq!(plan.remaining_bytes_to_free, 150);
+    }
+
+    #[test]
+    fn cache_access_updates_only_owned_entry_and_never_moves_lru_backwards() {
+        let mut db = store();
+        upsert_cache_entry(
+            &mut db,
+            &entry(
+                "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "body",
+                CacheKind::Body,
+                40,
+                10,
+            ),
+        )
+        .expect("body");
+        let account_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        db.execute(
+            "INSERT INTO accounts
+             (id, display_name, endpoints, username, auth_kind, secret_ref, state)
+             VALUES (?1, 'B', '{}', 'b', 'password', 'ref-b', 'active')",
+            params![account_b],
+        )
+        .expect("second account");
+        let mut foreign_entry = entry(
+            "cccccccc-cccc-cccc-cccc-cccccccccccc",
+            "body",
+            CacheKind::Body,
+            40,
+            30,
+        );
+        foreign_entry.account_id = account_b.to_owned();
+        upsert_cache_entry(&mut db, &foreign_entry).expect("same key in second account");
+
+        assert!(touch_cache_access(&db, ACCOUNT, "body", 20).expect("touch"));
+        assert!(touch_cache_access(&db, ACCOUNT, "body", 5).expect("older touch"));
+        assert!(!touch_cache_access(&db, ACCOUNT, "missing", 30).expect("missing"));
+        let accessed_at: i64 = db
+            .query_row(
+                "SELECT last_accessed_at FROM cache_entries
+                 WHERE account_id = ?1 AND cache_key = 'body'",
+                params![ACCOUNT],
+                |row| row.get(0),
+            )
+            .expect("timestamp");
+        assert_eq!(accessed_at, 20);
+        let foreign_accessed_at: i64 = db
+            .query_row(
+                "SELECT last_accessed_at FROM cache_entries
+                 WHERE account_id = ?1 AND cache_key = 'body'",
+                params![account_b],
+                |row| row.get(0),
+            )
+            .expect("foreign timestamp");
+        assert_eq!(foreign_accessed_at, 30);
     }
 
     #[test]

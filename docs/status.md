@@ -14,7 +14,12 @@
 ### Phase 07 slice 30: quota不足を明示するeviction plan
 
 - `CacheEvictionPlan`はcurrent/quota/planned bytesと不足bytesを返し、pin/protected entryしか残らない・候補上限に達する場合もquota未達を成功形に隠さない。
-- 検証: quotaを満たすLRU候補とdraft/outboxしかない不足ケースを追加。Windows ARM64 lib/Clippy/fmtを実行。
+- 検証: quotaを満たすLRU候補とdraft/outboxしかない不足ケースを追加。Windows ARM64 lib 54 passed、Clippy `-D warnings`、fmt成功。全6ターゲット full CI run 52738031888 success。
+
+### Phase 07 slice 31: cache access時のLRU更新
+
+- cache hit時にaccount + opaque cache keyでaccess時刻を更新するAPIを追加し、古い/逆行した時刻入力では既存時刻を後退させない。未知entryはfalseを返す。
+- 検証: account scope、未登録key、時刻逆行の回帰を含むWindows ARM64 lib 55 passed、Clippy `-D warnings`、fmt成功。全6ターゲットCIは未実施。
 
 ### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
 
