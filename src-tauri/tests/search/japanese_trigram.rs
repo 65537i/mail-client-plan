@@ -8,10 +8,11 @@ use mail_client_lib::search::{
 };
 use rusqlite::{Connection, params, params_from_iter};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -25,6 +26,7 @@ const BENCHMARK_MESSAGE_COUNT: usize = 100_000;
 const BENCHMARK_BODY_BYTES: usize = 10 * 1024;
 const BENCHMARK_QUERY_COUNT: usize = 100;
 const BENCHMARK_MAX_DATABASE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+static NEXT_TEMP_DATABASE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn crash_test_ready_path(database_path: &Path) -> PathBuf {
     let mut path = database_path.as_os_str().to_os_string();
@@ -184,16 +186,19 @@ impl TemporaryDatabase {
             .duration_since(UNIX_EPOCH)
             .expect("system clock before Unix epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "mail-client-search-{}-{nonce}.sqlite",
-            std::process::id()
-        ));
-        File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("create temporary search database");
-        Self { path }
+        for _ in 0..128 {
+            let id = NEXT_TEMP_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mail-client-search-{}-{nonce}-{id}.sqlite",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create temporary search database: {error}"),
+            }
+        }
+        panic!("could not allocate a unique temporary search database path");
     }
 
     fn cleanup(&self) -> std::io::Result<()> {

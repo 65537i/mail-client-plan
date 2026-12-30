@@ -25,7 +25,12 @@
 
 - migration v10はcache rowに`active`/`evicting`状態を追加。claimはunpinned・unprotectedのactive entryのみをaccount + keyで取得し、削除実行は外部blob storeへ委ねる。
 - startup recovery用のbounded pending query、blob removal failure時のrestore、blob removal成功または既に不存在の後にだけ呼ぶcompleteを追加。evicting中のtouch/pin/upsertで競合状態を成功扱いしない。evicting entryは新規LRU planに重複計上しない。
-- 検証: Windows ARM64 lib 57 passed。crash後の再発見、失敗時restore、再claim後complete、completeの冪等性、pinned/draft claim拒否、v9→v10データ保全、Clippy `-D warnings`、fmt成功。3OS CI未実施。
+- 検証: Windows ARM64 lib 57 passed。crash後の再発見、失敗時restore、再claim後complete、completeの冪等性、pinned/draft claim拒否、v9→v10データ保全、Clippy `-D warnings`、fmt成功。CI run 52758974910は5/6成功、macOS Intelで別既存AC-19 test fixtureのtemporary DB名衝突が1件発生。
+
+### Phase 07 slice 33: search test temporary DB names unique
+
+- 時刻粒度に依存していた一時DB名へprocess内atomic counterを加え、`create_new`の既存名だけをbounded retryする。ほかのfilesystem errorは明示的にfailする。
+- 検証: Windows ARM64 `japanese_trigram_search` 34 passed / 1 ignored、test-target Clippy `-D warnings`、fmt成功。修正後の全6ターゲットCIで再確認する。
 
 ### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
 
