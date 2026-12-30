@@ -23,6 +23,15 @@ pub enum CacheKind {
     Outbox,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEvictionPlan {
+    pub current_bytes: i64,
+    pub quota_bytes: i64,
+    pub candidates: Vec<CacheEntry>,
+    pub planned_bytes: i64,
+    pub remaining_bytes_to_free: i64,
+}
+
 impl CacheKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -133,7 +142,7 @@ pub fn plan_cache_eviction(
     account_id: &str,
     quota_bytes: i64,
     limit: usize,
-) -> Result<Vec<CacheEntry>, CacheError> {
+) -> Result<CacheEvictionPlan, CacheError> {
     if !valid_uuid(account_id) || quota_bytes < 0 || !(1..=1_000).contains(&limit) {
         return Err(CacheError::InvalidEntry);
     }
@@ -148,7 +157,13 @@ pub fn plan_cache_eviction(
         .optional()?
         .unwrap_or(0);
     if total <= quota_bytes {
-        return Ok(Vec::new());
+        return Ok(CacheEvictionPlan {
+            current_bytes: total,
+            quota_bytes,
+            candidates: Vec::new(),
+            planned_bytes: 0,
+            remaining_bytes_to_free: 0,
+        });
     }
     let mut deficit = total - quota_bytes;
     let mut statement = connection.prepare(
@@ -182,16 +197,24 @@ pub fn plan_cache_eviction(
             })
         },
     )?;
-    let mut plan = Vec::new();
+    let mut candidates = Vec::new();
+    let mut planned_bytes = 0;
     for row in rows {
         let entry = row?;
-        plan.push(entry.clone());
+        planned_bytes += entry.size_bytes;
         deficit -= entry.size_bytes;
+        candidates.push(entry);
         if deficit <= 0 {
             break;
         }
     }
-    Ok(plan)
+    Ok(CacheEvictionPlan {
+        current_bytes: total,
+        quota_bytes,
+        candidates,
+        planned_bytes,
+        remaining_bytes_to_free: deficit.max(0),
+    })
 }
 
 #[cfg(test)]
@@ -278,9 +301,45 @@ mod tests {
         .expect("outbox");
         assert!(pin_cache_entry(&mut db, ACCOUNT, "new-body", true,).expect("pin"));
 
-        let plan = plan_cache_eviction(&db, ACCOUNT, 100, 10).expect("plan");
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].cache_key, "old-body");
+        let plan = plan_cache_eviction(&db, ACCOUNT, 240, 10).expect("plan");
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].cache_key, "old-body");
+        assert_eq!(plan.current_bytes, 280);
+        assert_eq!(plan.planned_bytes, 40);
+        assert_eq!(plan.remaining_bytes_to_free, 0);
+    }
+
+    #[test]
+    fn eviction_plan_reports_unmet_quota_when_only_protected_entries_remain() {
+        let mut db = store();
+        upsert_cache_entry(
+            &mut db,
+            &entry(
+                "dddddddd-dddd-dddd-dddd-dddddddddddd",
+                "draft",
+                CacheKind::Draft,
+                100,
+                0,
+            ),
+        )
+        .expect("draft");
+        upsert_cache_entry(
+            &mut db,
+            &entry(
+                "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+                "outbox",
+                CacheKind::Outbox,
+                100,
+                0,
+            ),
+        )
+        .expect("outbox");
+
+        let plan = plan_cache_eviction(&db, ACCOUNT, 50, 10).expect("plan");
+        assert!(plan.candidates.is_empty());
+        assert_eq!(plan.current_bytes, 200);
+        assert_eq!(plan.planned_bytes, 0);
+        assert_eq!(plan.remaining_bytes_to_free, 150);
     }
 
     #[test]

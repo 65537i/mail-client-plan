@@ -9,6 +9,12 @@
 - migration v9はaccount-scoped `cache_entries`を追加し、body/attachment/draft/outbox、size、LRU時刻、pinned/protectedを保持する。draft/outboxはprotectedでLRU eviction対象から除外する。
 - `cache_store`はUUID/サイズ/keyを検証し、quota超過時にunpinned・unprotected entryだけを最古順で選ぶ。選択は削除を実行せず、account削除はcascadeでcache metadataを除去する。
 - 検証: Windows ARM64 lib 53 passed、cache target 2 passed、v9 migration 1 passed、Clippy `-D warnings`、fmt成功。
+- 全6ターゲット full CI run 52731224504 success: Windows x64/ARM64、Ubuntu x64/ARM64、macOS ARM64/Intelが全件成功。
+
+### Phase 07 slice 30: quota不足を明示するeviction plan
+
+- `CacheEvictionPlan`はcurrent/quota/planned bytesと不足bytesを返し、pin/protected entryしか残らない・候補上限に達する場合もquota未達を成功形に隠さない。
+- 検証: quotaを満たすLRU候補とdraft/outboxしかない不足ケースを追加。Windows ARM64 lib/Clippy/fmtを実行。
 
 ### Phase 07 slice 28: Windows WAL readiness marker の可視競合修正
 
